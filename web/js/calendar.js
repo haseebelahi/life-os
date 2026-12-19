@@ -1,0 +1,328 @@
+// Calendar screen: month heatmap + item selector + 30-day habit strip.
+
+import { api } from './api.js';
+import { esc } from './util.js';
+import {
+  todayISO,
+  addDaysISO,
+  parseMonthKey,
+  monthStartISO,
+  monthEndISO,
+  addMonths,
+  currentMonthKey,
+  daysInMonth,
+  monthLabel,
+  formatDayTitle,
+  formatLong,
+  formatShort,
+  rangeISO,
+  parseISO,
+  pad2,
+} from './dates.js';
+import { isItemActive, normalizeStatus, overallStatus, pctText, statusWord } from './status.js';
+import { ICON } from './icons.js';
+
+const CAL_SELECTION_KEY = 'lifeos.calSelected.v1';
+const MONTH_CACHE_LIMIT = 24;
+
+const monthCache = new Map(); // monthKey -> Map(date -> day)
+let stripCache = null; // { today, days: Map }
+let selectedKey = readSelection();
+
+function readSelection() {
+  try {
+    const v = localStorage.getItem(CAL_SELECTION_KEY);
+    return v && typeof v === 'string' ? v : 'overall';
+  } catch {
+    return 'overall';
+  }
+}
+
+function writeSelection(key) {
+  try {
+    localStorage.setItem(CAL_SELECTION_KEY, key);
+  } catch { /* ignore */ }
+}
+
+function cacheMonth(key, map) {
+  monthCache.set(key, map);
+  if (monthCache.size > MONTH_CACHE_LIMIT) {
+    monthCache.delete(monthCache.keys().next().value);
+  }
+}
+
+function mapDays(res) {
+  const map = new Map();
+  const days = Array.isArray(res && res.days) ? res.days : [];
+  for (const day of days) {
+    if (day && typeof day.date === 'string') map.set(day.date, day);
+  }
+  return map;
+}
+
+function statusFor(ctx, day, key, iso) {
+  if (key === 'overall') return day ? overallStatus(day) : 'none';
+  const item = ctx.itemsById.get(key);
+  if (item && ctx.isOff(item, iso)) return 'off';
+  if (!day) return 'none';
+  return normalizeStatus(day.scores && day.scores[key] && day.scores[key].status);
+}
+
+export function renderCalendar(root, { monthKey, ctx }) {
+  const today = todayISO();
+  const curMonth = currentMonthKey();
+  const parsed = parseMonthKey(monthKey);
+  let y;
+  let m;
+  let mk;
+  if (parsed && monthKey <= curMonth) {
+    y = parsed.y;
+    m = parsed.m;
+    mk = monthKey;
+  } else {
+    const cur = parseMonthKey(curMonth);
+    y = cur.y;
+    m = cur.m;
+    mk = curMonth;
+  }
+
+  const dim = daysInMonth(y, m);
+  const firstISO = monthStartISO(y, m);
+  const lastISO = monthEndISO(y, m);
+  const gridTo = lastISO < today ? lastISO : today;
+  const stripFrom = addDaysISO(today, -29);
+  const stripTo = today;
+
+  // Fall back to "Overall" if the stored selection is unknown.
+  const validKeys = new Set(['overall', ...ctx.scoredItems.map((it) => it.id)]);
+  if (!validKeys.has(selectedKey)) selectedKey = 'overall';
+
+  let alive = true;
+  let failures = 0;
+  let monthDays = monthCache.get(mk) || null;
+  let stripDays = stripCache && stripCache.today === today ? stripCache.days : null;
+
+  const lead = (parseISO(firstISO).getDay() + 6) % 7; // Monday-first grid
+  const monthTitle = monthLabel(y, m);
+
+  const selectedItem = () => (selectedKey === 'overall' ? null : ctx.itemsById.get(selectedKey) || null);
+  const selectedLabel = () => (selectedKey === 'overall' ? 'Overall' : (selectedItem()?.label || 'Overall'));
+
+  const chipsHtml = () => {
+    const list = [{ id: 'overall', label: 'Overall' }, ...ctx.scoredItems.map((it) => ({ id: it.id, label: it.label }))];
+    return list
+      .map((c) => `<button type="button" class="filter-chip" data-action="select-item" data-key="${esc(c.id)}" aria-pressed="${c.id === selectedKey}">${esc(c.label)}</button>`)
+      .join('');
+  };
+
+  root.innerHTML = `<section class="screen calendar-screen">
+    <header class="page-head">
+      <div class="page-head-text">
+        <p class="eyebrow">Calendar</p>
+        <h1 class="page-title">${esc(monthTitle)}</h1>
+      </div>
+      <div class="month-nav">
+        <button type="button" class="icon-btn" data-action="prev-month" aria-label="Previous month">${ICON.chevronLeft}</button>
+        <button type="button" class="icon-btn" data-action="next-month" aria-label="Next month" ${mk >= curMonth ? 'disabled' : ''}>${ICON.chevronRight}</button>
+      </div>
+    </header>
+    <div data-role="notice" hidden></div>
+    <div class="chip-row" role="group" aria-label="Colour calendar by">${chipsHtml()}</div>
+    <section class="card cal-card" aria-label="${esc(monthTitle)} heatmap">
+      <div class="cal-weekdays" aria-hidden="true"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div>
+      <div class="cal-grid" data-role="grid" role="group" aria-label="Days of ${esc(monthTitle)}"></div>
+      <div class="legend" data-role="legend" aria-hidden="true"></div>
+    </section>
+    <section class="card habit-card" aria-label="Habit strip, last 30 days">
+      <div class="habit-head">
+        <h2 class="card-title">Habit strip</h2>
+        <span class="card-sub">Last 30 days · ${esc(formatShort(stripFrom))} – ${esc(formatShort(today))}</span>
+      </div>
+      <div class="habit-wrap" data-role="habit-wrap">
+        <div class="habit-scroll" data-role="habit"></div>
+      </div>
+    </section>
+  </section>`;
+
+  const screenEl = root.firstElementChild;
+  const gridEl = screenEl.querySelector('[data-role="grid"]');
+  const legendEl = screenEl.querySelector('[data-role="legend"]');
+  const habitEl = screenEl.querySelector('[data-role="habit"]');
+  const noticeEl = screenEl.querySelector('[data-role="notice"]');
+  const chipRowEl = screenEl.querySelector('.chip-row');
+
+  function showNotice() {
+    if (!noticeEl) return;
+    noticeEl.hidden = false;
+    noticeEl.className = 'notice';
+    noticeEl.textContent = "Offline — couldn't refresh calendar data.";
+  }
+
+  function cellLabel(iso, status, day) {
+    const long = formatLong(iso);
+    if (selectedKey === 'overall') {
+      if (status === 'none') return `${long}: not logged`;
+      const score = day && day.overall ? day.overall.score : null;
+      if (status === 'in_progress') return `${long}: in progress${score != null ? ` ${pctText(score)}` : ''}`;
+      return `${long}: overall ${pctText(score)}`;
+    }
+    return `${long}: ${selectedLabel()} — ${statusWord(status)}`;
+  }
+
+  function renderLegend() {
+    const item = selectedItem();
+    if (!item) {
+      legendEl.innerHTML = '<span><i data-status="green"></i>80%+</span><span><i data-status="yellow"></i>55–79%</span><span><i data-status="red"></i>Below 55%</span><span><i data-status="pending"></i>In progress</span><span><i data-status="none"></i>Not logged</span>';
+    } else {
+      legendEl.innerHTML = '<span><i data-status="green"></i>Green</span><span><i data-status="yellow"></i>Yellow</span><span><i data-status="red"></i>Red</span><span><i data-status="pending"></i>Pending</span><span><i data-status="none"></i>Not logged</span>';
+    }
+  }
+
+  function renderGrid() {
+    if (!gridEl) return;
+    const dayMap = monthDays instanceof Map ? monthDays : new Map();
+    const cells = [];
+    for (let i = 0; i < lead; i += 1) cells.push('<span class="cal-pad" aria-hidden="true"></span>');
+    for (let d = 1; d <= dim; d += 1) {
+      const iso = `${mk}-${pad2(d)}`;
+      if (iso > today) {
+        cells.push(`<span class="cal-cell is-future" aria-label="${esc(formatDayTitle(iso))}"><span class="cal-num">${d}</span></span>`);
+        continue;
+      }
+      const day = dayMap.get(iso);
+      const status = statusFor(ctx, day, selectedKey, iso);
+      const label = cellLabel(iso, status, day);
+      cells.push(`<button type="button" class="cal-cell${iso === today ? ' is-today' : ''}" data-date="${iso}" data-status="${status}" aria-label="${esc(label)}"><span class="cal-num">${d}</span></button>`);
+    }
+    gridEl.innerHTML = cells.join('');
+    renderLegend();
+  }
+
+  function renderHabit() {
+    if (!habitEl) return;
+    const rows = ctx.scoredItems;
+    if (!rows.length) {
+      habitEl.innerHTML = '<p class="empty-note">No scored items configured.</p>';
+      return;
+    }
+    const dates = rangeISO(stripFrom, stripTo);
+    const map = stripDays instanceof Map ? stripDays : new Map();
+    const parts = ['<div class="habit-table" role="table" aria-label="Last 30 days by item">'];
+    parts.push('<span class="habit-corner" aria-hidden="true">Item</span>');
+    for (const d of dates) {
+      parts.push(`<span class="habit-daynum${d === today ? ' is-today' : ''}" aria-hidden="true">${parseISO(d).getDate()}</span>`);
+    }
+    for (const item of rows) {
+      parts.push(`<span class="habit-label" role="rowheader" title="${esc(item.label)}">${esc(item.label)}</span>`);
+      for (const d of dates) {
+        const active = isItemActive(item, d);
+        const off = ctx.isOff(item, d);
+        const day = map.get(d);
+        const status = !active
+          ? 'inactive'
+          : off
+            ? 'off'
+            : day
+              ? normalizeStatus(day.scores && day.scores[item.id] && day.scores[item.id].status)
+              : 'none';
+        const label = `${formatLong(d)} — ${item.label}: ${statusWord(status)}`;
+        parts.push(`<button type="button" class="hcell${d === today ? ' is-today' : ''}" data-date="${d}" data-status="${status}" aria-label="${esc(label)}" title="${esc(label)}"></button>`);
+      }
+    }
+    parts.push('</div>');
+    habitEl.innerHTML = parts.join('');
+    scrollHabitToLatest();
+  }
+
+  function updateHabitFade(scroller) {
+    const wrap = scroller && scroller.closest ? scroller.closest('.habit-wrap') : null;
+    if (wrap) wrap.classList.toggle('can-scroll-left', scroller.scrollLeft > 2);
+  }
+
+  // The strip always opens on the most recent day; older history sits to the left.
+  function scrollHabitToLatest() {
+    const scroller = screenEl.querySelector('.habit-scroll');
+    if (!scroller) return;
+    scroller.scrollLeft = scroller.scrollWidth;
+    updateHabitFade(scroller);
+  }
+
+  function onScroll(ev) {
+    const t = ev.target;
+    if (t && t.classList && t.classList.contains('habit-scroll')) updateHabitFade(t);
+  }
+
+  function onClick(ev) {
+    const target = ev.target.closest('[data-action], .cal-cell[data-date], .hcell[data-date]');
+    if (!target || !screenEl.contains(target)) return;
+    const action = target.dataset.action;
+
+    if (action === 'prev-month') {
+      location.hash = `#/calendar/${addMonths(y, m, -1)}`;
+      return;
+    }
+    if (action === 'next-month') {
+      const next = addMonths(y, m, 1);
+      if (next <= currentMonthKey()) location.hash = `#/calendar/${next}`;
+      return;
+    }
+    if (action === 'select-item') {
+      const key = target.dataset.key;
+      if (!validKeys.has(key) || key === selectedKey) return;
+      selectedKey = key;
+      writeSelection(key);
+      chipRowEl.querySelectorAll('.filter-chip').forEach((chip) => {
+        chip.setAttribute('aria-pressed', String(chip.dataset.key === selectedKey));
+      });
+      renderGrid();
+      return;
+    }
+    const date = target.dataset.date;
+    if (date) location.hash = `#/today/${date}`;
+  }
+
+  screenEl.addEventListener('click', onClick);
+  screenEl.addEventListener('scroll', onScroll, true);
+
+  renderGrid();
+  renderHabit();
+
+  // Bring a persisted selection into view when the chip row overflows.
+  const activeChip = chipRowEl.querySelector('.filter-chip[aria-pressed="true"]');
+  if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+    const rowWidth = chipRowEl.clientWidth;
+    const chipLeft = activeChip.offsetLeft - chipRowEl.offsetLeft;
+    if (chipLeft + activeChip.offsetWidth > rowWidth || chipLeft < 0) {
+      chipRowEl.scrollLeft = Math.max(0, chipLeft - (rowWidth - activeChip.offsetWidth) / 2);
+    }
+  }
+
+  // ---------- data ----------
+
+  function onFail() {
+    if (!alive) return;
+    failures += 1;
+    if (failures >= 2) showNotice();
+  }
+
+  const monthReq = api.getRange(firstISO, gridTo).then((res) => {
+    if (!alive) return;
+    monthDays = mapDays(res);
+    cacheMonth(mk, monthDays);
+    renderGrid();
+  }).catch(onFail);
+
+  const stripPromise = api.getRange(stripFrom, stripTo).then((res) => {
+    if (!alive) return;
+    stripDays = mapDays(res);
+    stripCache = { today, days: stripDays };
+    renderHabit();
+  }).catch(onFail);
+
+  // Keep a reference so linters don't flag unused promises; failure is handled above.
+  void Promise.allSettled([monthReq, stripPromise]);
+
+  return function cleanup() {
+    alive = false;
+  };
+}

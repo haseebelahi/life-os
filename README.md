@@ -1,0 +1,196 @@
+# Life OS
+
+A private, single-user daily check-in and colour-coded habit calendar. It is not a to-do app: you log your day once or twice in under a minute, and the app turns those entries into a calendar heatmap so patterns and slippage are easy to see.
+
+Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML/CSS/vanilla JS with no build step, no frameworks, no CDN and no ORM. It is meant to sit behind [Tailscale](https://tailscale.com/) on a tiny personal server and be added to your phone's home screen as a PWA.
+
+## Features
+
+- **Today / check-in** — sections and controls are generated from your items config; one-thumb controls for time, bool, checklist, meal levels, choice, 1–5 scale and free text.
+- **Fast autosave** — changes are debounced and saved with `PUT`; failed saves queue locally and retry when back online, with a subtle Saved / Saving / Offline indicator.
+- **Close day** — a night check-in closes the day: scored items you left untouched are marked missed. Days can be reopened, and values can still be edited after closing.
+- **In progress today** — for today's open day the overall chip shows `In progress`; checklists that are not complete yet show a neutral `pending` status instead of red, while explicit misses (a false bool, a late time, too many points) still count.
+- **Weekends** — `weekend_days` marks selected weekdays as weekend. Items can be switched off (`"weekend": "off"`) or given overridden rules/targets, and off items are shown in a muted "Not expected today" row rather than scored.
+- **Temporary items** — `active_from` / `active_to` limit an item to a date range.
+- **Calendar** — month heatmap of the overall score, item selector (`Overall` plus each scored item), and a compact habit strip for recent history.
+- **Insights** — last 7 / 30 days, per-item completion percentage over days with a real score, logged-days count, and a small inline-SVG trend chart for scale items (stress / energy / mood when present in your config).
+- **PWA / offline** — web manifest, icons and a service worker (stale-while-revalidate for the app shell, network-first for `/api`).
+- **Dark and light themes** — dark by default, light via `prefers-color-scheme`.
+- **Data-driven** — item definitions, thresholds and weekend behaviour live in a JSON config; scores are computed on read, so editing thresholds applies retroactively.
+
+## Screenshots
+
+| Today | Calendar | Insights |
+|---|---|---|
+| ![Today check-in](docs/screenshots/today.png) | ![Calendar heatmap](docs/screenshots/calendar.png) | ![Insights](docs/screenshots/insights.png) |
+
+Screenshots use the generic example config and seeded demo data.
+
+## Quick start
+
+Requirements: Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+uv sync
+
+# Optional: seed a demo database with fake history ending today
+uv run python scripts/seed_demo.py --db data/demo.db --days 75
+
+# Run the app
+uv run uvicorn app.main:app --port 8300
+```
+
+Open <http://127.0.0.1:8300>. With no personal config present the app uses `config/items.example.json`. To make it yours, copy the example and edit it:
+
+```bash
+cp config/items.example.json config/items.json
+```
+
+`config/items.json` is gitignored. The seed script also reads whichever config is active (see `LIFEOS_ITEMS` below).
+
+Run the tests (they use the example config, never a personal one):
+
+```bash
+uv run pytest -q
+```
+
+## Configuration reference
+
+The active config is resolved in this order:
+
+1. `LIFEOS_ITEMS` environment variable (path to a JSON file), if set
+2. `config/items.json`, if it exists (personal config, not committed)
+3. `config/items.example.json`
+
+The file is a JSON object with two top-level keys:
+
+```json
+{
+  "weekend_days": ["sat", "sun"],
+  "items": [ /* item definitions in display order */ ]
+}
+```
+
+### Item fields
+
+| Field | Description |
+|---|---|
+| `id` | Unique lowercase snake_case identifier. Used as the key in stored values and scores. |
+| `label` | Display label. |
+| `section` | `morning`, `day`, `evening` or `reflection`. Items are shown in config order within their section. |
+| `type` | `time`, `bool`, `checklist`, `meal_levels`, `choice`, `scale` or `text`. |
+| `options` | For `checklist` and `choice`: `[{"id": "low", "label": "Low"}, ...]`. Option ids are lowercase snake_case (underscores allowed, no spaces). |
+| `meals` / `levels` | For `meal_levels`: lists of `{ "id", "label" }` entries. |
+| `min` / `max` | For `scale` (default 1–5); optional `low_label` / `high_label` hints. |
+| `target` / `note` | Optional display hints (for example a time target shown next to a time control). |
+| `rule` | Scoring rule object, interpreted by kind (see below). |
+| `active_from` / `active_to` | Optional ISO dates (`YYYY-MM-DD`). The item only counts inside the inclusive range; outside it its status is `inactive`. |
+| `scored` | Boolean, default `true`. Set `false` to track a value (for example a scale or note) without including it in scores or the overall score. |
+| `weekend` | Optional. Either `"off"` (not expected on weekend dates; never scored or red, though a value may still be logged and stored) or an object of overrides shallow-merged over the item on weekend dates, e.g. `{"target": "08:30", "rule": {...}}`. |
+
+The weekend rule is evaluated against the **logged date**: if `bedtime` is logged on a Saturday or Sunday, its weekend override applies (covering Friday and Saturday nights).
+
+### Value shapes
+
+| Type | Stored value |
+|---|---|
+| `time` | `"HH:MM"` in 24-hour format |
+| `bool` | `true` or `false` (an unset bool has no key) |
+| `checklist` | `{ option_id: true | false }` — partial ticks are valid values, unset options count as not done |
+| `meal_levels` | `{ meal_id: level_id }` — missing meals count as 0 points |
+| `choice` | option id string |
+| `scale` | integer between `min` and `max` |
+| `text` | string |
+
+### Rule kinds
+
+| Kind | Fields | Behaviour |
+|---|---|---|
+| `time_max` | `green_max`, `yellow_max`, optional `wrap_before` | Time at or before `green_max` → green; at or before `yellow_max` → yellow; later → red. With `wrap_before` (e.g. `"12:00"`), clock times before that boundary are treated as after midnight (+24 h), so `00:15` sorts after `23:45`. |
+| `time_range` | `green`: `[["HH:MM", "HH:MM"], ...]`, `yellow`: same shape | Green if the time is inside any green window; else yellow if inside any yellow window; else red. |
+| `checklist_count` | `green_min`, `yellow_min` | Counts ticked options: `>= green_min` green; `>= yellow_min` yellow; otherwise red. |
+| `bool` | `"true"` / `"false"` status names (usually green / red) | Maps true to the `"true"` status and false to the `"false"` status. |
+| `points_sum` | `level_points`: `{ level_id: points }`, `green_max`, `yellow_max` | Sums points for the levels present across meals: `<= green_max` green; `<= yellow_max` yellow; else red. |
+| `choice` | `green`, `yellow`, `red`: arrays of option ids | Maps the chosen option id to its status. |
+| `unscored` | — | Used with `"scored": false`; value is tracked but never scored. |
+
+### Scoring rules
+
+- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on a weekend date), and `pending` (today-open incomplete checklist; score `null`).
+- **Missing is not failed**: on an open day an item with no value is `none`, never red. A day with no entry is unlogged.
+- **Overall** = mean of real item scores (`green`/`yellow`/`red`) of scored, active, non-off items. `>= 0.8` green, `>= 0.55` yellow, else red. With fewer than 3 real scores there is no numeric overall score (`score: null`).
+- **Closed day**: every scored, active item with no value becomes `red` (missed). Off and inactive items stay `off` / `inactive` and are excluded.
+- **Today (open)**: overall status is `in_progress` (with the computed score when it exists). Checklist items whose computed status would be red or yellow become `pending` with score `null` and are excluded from the overall mean; explicit values of other types keep their real status.
+- **Weekend off items** are never counted, never pending and never red, even on a closed day.
+- **Reopen** (`closed: false`) restores open-day scoring but keeps stored values.
+
+## Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LIFEOS_DB` | `data/lifeos.db` | Path to the SQLite database. Parent directories are created automatically. |
+| `LIFEOS_ITEMS` | — | Path to an items config JSON file. Overrides `config/items.json` and the example fallback. |
+| `LIFEOS_TZ` | `Asia/Karachi` | IANA timezone used to decide the server's "today" (via `zoneinfo`). |
+
+## API summary
+
+All responses are JSON. Dates are `YYYY-MM-DD`; invalid dates and unknown item ids return `400`.
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/health` | `{"ok": true}`. |
+| `GET /api/config` | `{"items": [...], "weekend_days": [...]}` — all item definitions and weekend codes. |
+| `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`. |
+| `PUT /api/day/{date}` | Body `{"values": {...}}` and/or `{"closed": true | false}`. `values` merges per item (keys overwrite; `null` deletes a key). Closing a day with no row creates it; closing does not require values. Returns the same shape as GET. |
+| `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. |
+
+Scores are computed on read from the stored values, current config and date context (closed / today / weekend), so no re-scoring is needed after a threshold change.
+
+## Deployment notes
+
+Life OS is designed for a very small server (1 CPU, ~512 MB RAM is plenty). Run it with `uvicorn` against a persistent SQLite file and keep it reachable only from your Tailscale network.
+
+Example systemd unit:
+
+```ini
+[Unit]
+Description=Life OS
+After=network.target
+
+[Service]
+User=lifeos
+WorkingDirectory=/opt/life-os
+Environment=LIFEOS_DB=/var/lib/life-os/lifeos.db
+Environment=LIFEOS_TZ=Asia/Karachi
+ExecStart=/opt/life-os/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8300
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Expose it over Tailscale Serve only:
+
+```bash
+tailscale serve --bg 8300
+```
+
+Notes:
+
+- **There is no built-in authentication.** Bind uvicorn to `127.0.0.1` and use `tailscale serve` (or an equivalent private overlay) for remote access. Do **not** expose the port publicly or port-forward it from your router.
+- `tailscale serve` provides HTTPS on your tailnet; add the site to your phone's home screen for the full-screen PWA experience.
+- Back up the SQLite database file (with WAL mode, use `sqlite3 lifeos.db ".backup 'backup.db'"` or stop the service briefly). `data/` is gitignored.
+- The service worker caches the app shell with stale-while-revalidate and `/api` responses network-first; all static responses also send `Cache-Control: no-cache` for easy iteration.
+
+## Project layout
+
+```
+app/                    FastAPI app, storage, scoring, config loading
+config/items.example.json  generic example routine (public)
+config/items.json       personal config (gitignored)
+scripts/seed_demo.py    generic demo data seeder
+web/                    static PWA frontend (no build step)
+tests/                  pytest suite (uses the example config)
+docs/screenshots/       README screenshots
+pyproject.toml          uv project + dependencies
+```

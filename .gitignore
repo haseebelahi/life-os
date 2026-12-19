@@ -1,0 +1,12 @@
+# Private / local-only files (never commit)
+config/items.json
+SPEC.md
+/screenshots/
+.DS_Store
+
+# Data & environments
+data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,971 @@
+// Today / check-in screen. Optimised for speed, one thumb, autosave.
+// Includes "Close day" (night check-in) with confirm sheet and reopen.
+
+import {
+  api,
+  subscribeQueue,
+  enqueue,
+  getQueued,
+  queueSize,
+  flushQueue,
+  loadDayCache,
+  saveDayCache,
+  isOffline,
+  announceSynced,
+} from './api.js';
+import { esc, valuesEqual } from './util.js';
+import { todayISO, addDaysISO, weekdayName, formatDayTitle, nowHM } from './dates.js';
+import { ICON } from './icons.js';
+import {
+  groupBySection,
+  isItemActive,
+  isValuePresent,
+  normalizeStatus,
+  pctText,
+} from './status.js';
+
+const COLLAPSE_KEY = 'lifeos.collapsed.v1';
+
+function readCollapsed() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCollapsed(value) {
+  try {
+    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(value));
+  } catch { /* ignore quota errors */ }
+}
+
+function dotHtml(state) {
+  return `<span class="dot" data-state="${state}"></span>`;
+}
+
+function overallInner(status, score) {
+  if (status === 'in_progress') {
+    const value = typeof score === 'number' ? ` · ${pctText(score)}` : '';
+    return `${dotHtml('in_progress')}<span class="chip-cap chip-cap-strong">In progress</span>${value ? `<span class="chip-num">${esc(value)}</span>` : ''}`;
+  }
+  const text = status === 'none' || score == null ? '–' : pctText(score);
+  return `${dotHtml(status)}<span class="chip-num">${esc(text)}</span><span class="chip-cap">Overall</span>`;
+}
+
+function boolState(value) {
+  if (value === true) return 'done';
+  if (value === false) return 'missed';
+  return 'unset';
+}
+
+function boolStateWord(state) {
+  if (state === 'done') return 'done';
+  if (state === 'missed') return 'missed';
+  return 'not logged';
+}
+
+const GLYPH_UNSET = '<svg class="ic switch-glyph glyph-unset" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 12h11"/></svg>';
+const GLYPH_DONE = '<svg class="ic switch-glyph glyph-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
+const GLYPH_MISSED = '<svg class="ic switch-glyph glyph-missed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>';
+
+function weekendTarget(override) {
+  if (!override) return null;
+  if (typeof override.target === 'string') return override.target;
+  const greenMax = override.rule && override.rule.green_max;
+  return typeof greenMax === 'string' ? greenMax : null;
+}
+
+function timeHint(item, env) {
+  const bits = [];
+  const override = env && env.ctx && env.date ? env.ctx.weekendOverride(item, env.date) : null;
+  const note = (override && typeof override.note === 'string' && override.note) || item.note;
+  if (note) bits.push(String(note));
+  const wTarget = weekendTarget(override);
+  if (wTarget) bits.push(`weekend target ${wTarget}`);
+  else if (item.target && typeof item.target === 'string') bits.push(`target ${item.target}`);
+  return bits.join(' · ');
+}
+
+function scaleHint(item, env) {
+  const override = env && env.ctx && env.date ? env.ctx.weekendOverride(item, env.date) : null;
+  const src = override || item;
+  if (src.low_label && src.high_label) return `${src.low_label} → ${src.high_label}`;
+  return '';
+}
+
+function labelBlock(item, { forId = '', hint = '' } = {}) {
+  const cls = 'item-label';
+  const labelTag = forId
+    ? `<label class="${cls}" for="${esc(forId)}">${esc(item.label)}</label>`
+    : `<span class="${cls}">${esc(item.label)}</span>`;
+  return `<span class="item-label-block">${labelTag}${hint ? `<span class="item-hint">${esc(hint)}</span>` : ''}</span>`;
+}
+
+function buildItem(item, value, env = {}) {
+  const id = item.id;
+  switch (item.type) {
+    case 'bool': {
+      // Tri-state: unset (no value) → done (true) → missed (false) → unset.
+      const state = boolState(value);
+      return `<div class="item" data-type="bool" data-item="${esc(id)}">
+        <div class="item-row">
+          ${labelBlock(item)}
+          <button type="button" class="switch" data-state="${state}" aria-label="${esc(item.label)}: ${boolStateWord(state)}" data-action="toggle-bool">
+            <span class="switch-track"><span class="switch-knob">${GLYPH_UNSET}${GLYPH_DONE}${GLYPH_MISSED}</span></span>
+          </button>
+        </div>
+      </div>`;
+    }
+
+    case 'time': {
+      const v = typeof value === 'string' ? value.slice(0, 5) : '';
+      const inputId = `in-${id}`;
+      const showNow = id !== 'bedtime';
+      const hint = timeHint(item, env);
+      return `<div class="item" data-type="time" data-item="${esc(id)}">
+        <div class="item-row">
+          ${labelBlock(item, { forId: inputId, hint })}
+          <div class="time-controls">
+            <input class="time-input${v ? ' has-value' : ''}" type="time" id="${esc(inputId)}" value="${esc(v)}" data-input="time" aria-label="${esc(item.label)}" autocomplete="off">
+            ${showNow ? `<button type="button" class="now-btn" data-action="now" aria-label="Set ${esc(item.label)} to now">Now</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    case 'checklist': {
+      const obj = value && typeof value === 'object' ? value : {};
+      const opts = item.options || [];
+      const count = opts.filter((o) => obj[o.id] === true).length;
+      return `<div class="item item-stack" data-type="checklist" data-item="${esc(id)}">
+        <div class="item-row item-row-head">
+          ${labelBlock(item)}
+          <span class="item-meta" data-role="meta">${count}/${opts.length}</span>
+        </div>
+        <div class="chips" role="group" aria-label="${esc(item.label)}">
+          ${opts.map((o) => `<button type="button" class="chip" data-action="toggle-chip" data-option="${esc(o.id)}" aria-pressed="${obj[o.id] === true}">${esc(o.label)}</button>`).join('')}
+        </div>
+      </div>`;
+    }
+
+    case 'meal_levels': {
+      const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+      const meals = item.meals || [];
+      const levels = item.levels || [];
+      return `<div class="item item-stack" data-type="meal_levels" data-item="${esc(id)}">
+        <div class="item-row item-row-head">${labelBlock(item)}</div>
+        <div class="meal-list">
+          ${meals.map((meal) => {
+            const raw = obj[meal.id];
+            const current = typeof raw === 'string' && levels.some((l) => l.id === raw) ? raw : null;
+            return `<div class="meal-row" data-meal="${esc(meal.id)}">
+              <span class="meal-label">${esc(meal.label)}</span>
+              <div class="seg seg-level" role="group" aria-label="${esc(item.label)} – ${esc(meal.label)}">
+                ${levels.map((l, i) => `<button type="button" class="level-btn" data-action="set-level" data-meal="${esc(meal.id)}" data-level="${esc(l.id)}" data-level-index="${i}" aria-pressed="${current === l.id}">${esc(l.label)}</button>`).join('')}
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+    }
+
+    case 'choice': {
+      const opts = item.options || [];
+      return `<div class="item" data-type="choice" data-item="${esc(id)}">
+        <div class="item-row">
+          ${labelBlock(item)}
+          <div class="seg seg-choice" role="group" aria-label="${esc(item.label)}">
+            ${opts.map((o) => `<button type="button" data-action="set-choice" data-option="${esc(o.id)}" aria-pressed="${value === o.id}">${esc(o.label)}</button>`).join('')}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    case 'scale': {
+      const v = typeof value === 'number' ? value : null;
+      const min = item.min ?? 1;
+      const max = item.max ?? 5;
+      const nums = [];
+      for (let n = min; n <= max; n += 1) nums.push(n);
+      return `<div class="item" data-type="scale" data-item="${esc(id)}">
+        <div class="item-row">
+          ${labelBlock(item, { hint: scaleHint(item, env) })}
+          <div class="scale" role="radiogroup" aria-label="${esc(item.label)}">
+            ${nums.map((n) => `<button type="button" class="scale-dot" role="radio" aria-checked="${v === n}" data-action="set-scale" data-value="${n}" aria-label="${n} out of ${max}">${n}</button>`).join('')}
+          </div>
+        </div>
+      </div>`;
+    }
+
+    case 'text': {
+      const inputId = `in-${id}`;
+      return `<div class="item item-stack" data-type="text" data-item="${esc(id)}">
+        <div class="item-row item-row-head">
+          <label class="item-label" for="${esc(inputId)}">${esc(item.label)}</label>
+        </div>
+        <textarea class="text-input" id="${esc(inputId)}" rows="2" placeholder="Anything worth remembering…" data-input="text">${esc(typeof value === 'string' ? value : '')}</textarea>
+      </div>`;
+    }
+
+    default:
+      return '';
+  }
+}
+
+export function renderToday(root, { date, ctx }) {
+  const today = todayISO();
+  const isLatest = date >= today;
+  const itemsById = new Map(ctx.items.map((it) => [it.id, it]));
+  // All active items (expected + weekend "off"); off items are grouped into a
+  // collapsed "Not expected today" row per section.
+  const activeItems = ctx.items.filter((it) => isItemActive(it, date));
+  const expectedItems = activeItems.filter((it) => !ctx.isOff(it, date));
+  const env = { date, ctx };
+  const groups = groupBySection(activeItems)
+    .map((group) => {
+      const offItems = group.items.filter((it) => ctx.isOff(it, date));
+      const expected = group.items.filter((it) => !ctx.isOff(it, date));
+      return { ...group, items: expected, offItems };
+    })
+    .filter((group) => group.items.length > 0 || group.offItems.length > 0);
+
+  const cached = loadDayCache(date);
+  const baseDay = cached || {
+    date,
+    values: {},
+    scores: {},
+    overall: { status: 'none', score: null },
+    updated_at: null,
+    closed: false,
+  };
+
+  const s = {
+    alive: true,
+    seq: 0,
+    date,
+    ctx,
+    itemsById,
+    groups,
+    activeItems,
+    expectedItems,
+    values: { ...(baseDay.values || {}) },
+    scores: baseDay.scores || {},
+    overall: baseDay.overall || { status: 'none', score: null },
+    updatedAt: baseDay.updated_at || null,
+    closed: Boolean(baseDay.closed),
+    pending: {},
+    pendingClosed: undefined,
+    inFlight: false,
+    timer: 0,
+    status: 'idle',
+    collapsed: readCollapsed(),
+  };
+
+  // Overlay any unsynced offline edits on top of cached/server values.
+  const queuedAtStart = getQueued(date);
+  if (queuedAtStart) {
+    for (const [k, v] of Object.entries(queuedAtStart.values)) {
+      if (v === null) delete s.values[k];
+      else s.values[k] = v;
+    }
+    if (typeof queuedAtStart.closed === 'boolean') s.closed = queuedAtStart.closed;
+  }
+
+  const initialOverallStatus = normalizeStatus(s.overall && s.overall.status);
+  const initialScore = typeof (s.overall && s.overall.score) === 'number' ? s.overall.score : null;
+
+  const dotFor = (item) => {
+    if (item.scored) {
+      const st = normalizeStatus(s.scores && s.scores[item.id] && s.scores[item.id].status);
+      return st === 'inactive' ? 'none' : st;
+    }
+    return isValuePresent(item, s.values[item.id]) ? 'logged' : 'none';
+  };
+
+  // Off items are never scored, so their row dots only show whether something
+  // optional was logged.
+  const offDotFor = (item) => (isValuePresent(item, s.values[item.id]) ? 'logged' : 'none');
+
+  const sectionHtml = (group) => {
+    const collapsed = s.collapsed[group.id] === true;
+    const hasActions = group.items.some((it) => it.type === 'bool' || it.type === 'checklist');
+    const offHtml = group.offItems.length
+      ? `<div class="off-row" data-off-row="${esc(group.id)}" data-expanded="false">
+          <button type="button" class="off-toggle" data-action="toggle-off" aria-expanded="false" aria-controls="off-body-${esc(group.id)}" aria-label="Not expected today: ${esc(group.offItems.map((it) => it.label).join(', '))}">
+            <span class="off-chevron" aria-hidden="true">${ICON.chevronRight}</span>
+            <span class="off-title">Not expected today</span>
+            <span class="off-dots" aria-hidden="true">${group.offItems.map((it) => dotHtml(offDotFor(it))).join('')}</span>
+          </button>
+          <div class="off-body" id="off-body-${esc(group.id)}" hidden>
+            ${group.offItems.map((it) => buildItem(it, s.values[it.id], env)).join('')}
+          </div>
+        </div>`
+      : '';
+    return `<section class="card section" data-section="${esc(group.id)}" data-collapsed="${collapsed}">
+      <div class="section-head">
+        <button type="button" class="section-toggle" data-action="toggle-section" aria-expanded="${!collapsed}" aria-controls="body-${esc(group.id)}">
+          ${ICON.chevronDown}
+          <span class="section-title">${esc(group.title)}</span>
+          <span class="section-dots" aria-hidden="true">${group.items.map((it) => dotHtml(dotFor(it))).join('')}</span>
+        </button>
+        ${hasActions ? `<button type="button" class="all-done-btn" data-action="all-done" aria-label="Mark all items in ${esc(group.title)} done"><span>All done</span>${ICON.check}</button>` : ''}
+      </div>
+      <div class="section-body" id="body-${esc(group.id)}">
+        ${group.items.map((it) => buildItem(it, s.values[it.id], env)).join('')}
+        ${offHtml}
+      </div>
+    </section>`;
+  };
+
+  const eyebrowRow = `<span class="eyebrow">${esc(weekdayName(date))}</span><span class="day-tag-slot" data-role="day-tag"></span>${isLatest ? '' : '<button type="button" class="go-today" data-action="go-today">Back to today</button>'}`;
+
+  root.innerHTML = `<section class="screen today-screen">
+    <header class="card day-header">
+      <div class="day-top">
+        <button type="button" class="icon-btn" data-action="prev-day" aria-label="Previous day">${ICON.chevronLeft}</button>
+        <div class="day-title">
+          <div class="eyebrow-row">${eyebrowRow}</div>
+          <h1>${esc(formatDayTitle(date))}</h1>
+        </div>
+        <button type="button" class="icon-btn" data-action="next-day" aria-label="Next day" ${isLatest ? 'disabled' : ''}>${ICON.chevronRight}</button>
+      </div>
+      <div class="day-meta">
+        <span class="overall-chip" data-role="overall" data-status="${initialOverallStatus}">${overallInner(initialOverallStatus, initialScore)}</span>
+        <span class="save-status" data-role="save" data-state="idle" aria-live="polite"><span class="save-dot" aria-hidden="true"></span><span data-role="save-text"></span></span>
+      </div>
+    </header>
+    <div class="sections">
+      ${groups.length ? groups.map(sectionHtml).join('') : '<div class="card card-pad"><p class="empty-note">No items are active on this day.</p></div>'}
+    </div>
+    <section class="card close-card" data-role="close-card" data-closed="false" aria-label="Close day"></section>
+  </section>`;
+
+  const screenEl = root.firstElementChild;
+  const itemEls = new Map();
+  screenEl.querySelectorAll('.item').forEach((el) => itemEls.set(el.dataset.item, el));
+  const sectionEls = new Map();
+  screenEl.querySelectorAll('.section').forEach((el) => sectionEls.set(el.dataset.section, el));
+  const saveEl = screenEl.querySelector('[data-role="save"]');
+  const saveTextEl = screenEl.querySelector('[data-role="save-text"]');
+  const overallEl = screenEl.querySelector('[data-role="overall"]');
+  const closeCardEl = screenEl.querySelector('[data-role="close-card"]');
+  const dayTagEl = screenEl.querySelector('[data-role="day-tag"]');
+  // The sheet is mounted on <body> so position: fixed is always viewport-relative
+  // (the screen enter animation uses transform, which would trap fixed children).
+  const sheetEl = document.createElement('div');
+  sheetEl.className = 'sheet-layer';
+  sheetEl.dataset.role = 'sheet';
+  sheetEl.hidden = true;
+  document.body.appendChild(sheetEl);
+  let sheetOpen = false;
+  let lastSheetTrigger = null;
+
+  // ---------- rendering helpers ----------
+
+  function saveLabel(kind) {
+    if (kind === 'saving') return 'Saving…';
+    if (kind === 'saved') return 'Saved';
+    if (kind === 'offline') {
+      const unsynced = queueSize() > 0 || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.inFlight;
+      return unsynced ? 'Offline – will sync' : 'Offline';
+    }
+    return '';
+  }
+
+  function setStatus(kind) {
+    s.status = kind;
+    if (!s.alive || !saveEl) return;
+    if (saveEl.dataset.state !== kind) saveEl.dataset.state = kind;
+    const text = saveLabel(kind);
+    if (saveTextEl && saveTextEl.textContent !== text) saveTextEl.textContent = text;
+  }
+
+  function closeCardInner() {
+    if (s.closed) {
+      return `<div class="closed-row">
+        <div class="closed-copy">
+          <p class="closed-title"><span class="closed-check" aria-hidden="true">${ICON.check}</span><span>Day closed</span></p>
+          <p class="close-sub">Untouched scored items were marked missed. You can still edit values above.</p>
+        </div>
+        <button type="button" class="reopen-btn" data-action="reopen-day">Reopen</button>
+      </div>`;
+    }
+    return `<p class="eyebrow">Night check-in</p>
+      <h2 class="close-title">Done for the day?</h2>
+      <p class="close-sub">Closing the day marks any scored items you left untouched as missed.</p>
+      <button type="button" class="close-btn btn-primary" data-action="open-close-sheet">Close day</button>`;
+  }
+
+  function refreshCloseCard() {
+    if (dayTagEl) {
+      if (s.closed) dayTagEl.innerHTML = '<span class="today-tag is-closed">Closed</span>';
+      else if (isLatest) dayTagEl.innerHTML = '<span class="today-tag">Today</span>';
+      else dayTagEl.innerHTML = '';
+    }
+    if (!closeCardEl) return;
+    closeCardEl.dataset.closed = String(s.closed);
+    closeCardEl.innerHTML = closeCardInner();
+    if (sheetOpen) closeSheet({ restoreFocus: false });
+  }
+
+  function refreshScores() {
+    if (overallEl) {
+      const st = normalizeStatus(s.overall && s.overall.status);
+      const score = typeof (s.overall && s.overall.score) === 'number' ? s.overall.score : null;
+      if (overallEl.dataset.status !== st) overallEl.dataset.status = st;
+      const html = overallInner(st, score);
+      if (overallEl.dataset.html !== html) {
+        overallEl.innerHTML = html;
+        overallEl.dataset.html = html;
+      }
+    }
+    refreshAllDots();
+    refreshAllDone();
+    refreshCloseCard();
+  }
+
+  function refreshAllDots() {
+    for (const group of groups) {
+      const sec = sectionEls.get(group.id);
+      if (!sec) continue;
+      const holder = sec.querySelector('.section-dots');
+      if (holder) holder.innerHTML = group.items.map((it) => dotHtml(dotFor(it))).join('');
+      const offHolder = sec.querySelector('.off-dots');
+      if (offHolder) offHolder.innerHTML = group.offItems.map((it) => dotHtml(offDotFor(it))).join('');
+    }
+  }
+
+  function isChecklistComplete(item) {
+    const opts = item.options || [];
+    if (!opts.length) return true;
+    const cur = s.values[item.id];
+    return typeof cur === 'object' && cur !== null && opts.every((o) => cur[o.id] === true);
+  }
+
+  function refreshAllDone() {
+    for (const group of groups) {
+      const actionable = group.items.filter((it) => it.type === 'bool' || it.type === 'checklist');
+      if (!actionable.length) continue;
+      const done = actionable.every((it) => (it.type === 'bool' ? s.values[it.id] === true : isChecklistComplete(it)));
+      const sec = sectionEls.get(group.id);
+      const btn = sec && sec.querySelector('.all-done-btn');
+      if (btn) btn.classList.toggle('is-done', done);
+    }
+  }
+
+  function syncControl(item, value) {
+    const el = itemEls.get(item.id);
+    if (!el) return;
+    switch (item.type) {
+      case 'bool': {
+        const btn = el.querySelector('.switch');
+        if (!btn) break;
+        const state = boolState(value);
+        btn.dataset.state = state;
+        btn.setAttribute('aria-label', `${item.label}: ${boolStateWord(state)}`);
+        break;
+      }
+      case 'time': {
+        const input = el.querySelector('.time-input');
+        if (!input) break;
+        const v = typeof value === 'string' ? value.slice(0, 5) : '';
+        if (input.value !== v) input.value = v;
+        input.classList.toggle('has-value', v !== '');
+        break;
+      }
+      case 'checklist': {
+        const obj = value && typeof value === 'object' ? value : {};
+        const opts = item.options || [];
+        let count = 0;
+        el.querySelectorAll('.chip').forEach((btn) => {
+          const on = obj[btn.dataset.option] === true;
+          if (on) count += 1;
+          btn.setAttribute('aria-pressed', String(on));
+        });
+        const meta = el.querySelector('[data-role="meta"]');
+        if (meta) meta.textContent = `${count}/${opts.length}`;
+        break;
+      }
+      case 'meal_levels': {
+        const obj = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        const levels = item.levels || [];
+        el.querySelectorAll('.level-btn').forEach((btn) => {
+          const raw = obj[btn.dataset.meal];
+          const current = typeof raw === 'string' && levels.some((l) => l.id === raw) ? raw : null;
+          btn.setAttribute('aria-pressed', String(current === btn.dataset.level));
+        });
+        break;
+      }
+      case 'choice': {
+        el.querySelectorAll('.seg-choice button').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(value === btn.dataset.option));
+        });
+        break;
+      }
+      case 'scale': {
+        el.querySelectorAll('.scale-dot').forEach((btn) => {
+          btn.setAttribute('aria-checked', String(value === Number(btn.dataset.value)));
+        });
+        break;
+      }
+      case 'text': {
+        const input = el.querySelector('.text-input');
+        if (!input || document.activeElement === input) break;
+        const v = typeof value === 'string' ? value : '';
+        if (input.value !== v) input.value = v;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function syncAllControls() {
+    for (const item of activeItems) syncControl(item, s.values[item.id]);
+  }
+
+  function applyServerValues(serverValues) {
+    const merged = { ...(serverValues || {}) };
+    for (const [k, v] of Object.entries(s.pending)) {
+      if (v === null) delete merged[k];
+      else merged[k] = v;
+    }
+    if (valuesEqual(merged, s.values)) return;
+    s.values = merged;
+    syncAllControls();
+    refreshAllDots();
+    refreshAllDone();
+  }
+
+  // Apply scores / overall / closed from a day response. An optimistic local
+  // closed toggle (pendingClosed) always wins until its own PUT settles.
+  function applyDayMeta(res) {
+    s.scores = (res && res.scores) || {};
+    s.overall = (res && res.overall) || { status: 'none', score: null };
+    if (res && res.updated_at) s.updatedAt = res.updated_at;
+    if (s.pendingClosed !== undefined) s.closed = s.pendingClosed;
+    else s.closed = Boolean(res && res.closed);
+  }
+
+  // ---------- confirm sheet ----------
+
+  function buildSheetHtml() {
+    // Close-day sheet only concerns scored items expected on this date;
+    // weekend "off" items are never listed as missed.
+    const untouched = s.expectedItems.filter((it) => it.scored && !isValuePresent(it, s.values[it.id]));
+    const title = `Close ${formatDayTitle(s.date)}?`;
+    const body = untouched.length
+      ? `<p class="sheet-text">These scored items are still untouched. Closing the day will mark them missed:</p>
+        <ul class="sheet-list">${untouched.map((it) => `<li class="sheet-item">${dotHtml('none')}<span>${esc(it.label)}</span></li>`).join('')}</ul>`
+      : '<p class="sheet-text">Every scored item has a value. Nothing will be marked missed.</p>';
+    return `<div class="sheet-scrim" data-action="dismiss-sheet"></div>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-grab" aria-hidden="true"></div>
+        <h2 class="sheet-title" id="sheet-title">${esc(title)}</h2>
+        ${body}
+        <p class="sheet-note">You can still edit values after closing, and reopen the day at any time.</p>
+        <div class="sheet-actions">
+          <button type="button" class="sheet-btn sheet-btn-ghost" data-action="dismiss-sheet">Cancel</button>
+          <button type="button" class="sheet-btn sheet-btn-primary" data-action="confirm-close">Close day</button>
+        </div>
+      </div>`;
+  }
+
+  function openCloseSheet(trigger) {
+    if (!sheetEl || s.closed) return;
+    lastSheetTrigger = trigger || null;
+    sheetEl.innerHTML = buildSheetHtml();
+    sheetEl.hidden = false;
+    sheetOpen = true;
+    document.body.classList.add('sheet-open');
+    const primary = sheetEl.querySelector('.sheet-btn-primary');
+    if (primary) primary.focus({ preventScroll: true });
+    else return;
+    requestAnimationFrame(() => {
+      if (sheetOpen) sheetEl.classList.add('is-open');
+    });
+  }
+
+  function closeSheet({ restoreFocus = false } = {}) {
+    if (!sheetEl || !sheetOpen) return;
+    sheetOpen = false;
+    sheetEl.classList.remove('is-open');
+    sheetEl.hidden = true;
+    sheetEl.innerHTML = '';
+    document.body.classList.remove('sheet-open');
+    if (restoreFocus && lastSheetTrigger && document.contains(lastSheetTrigger)) {
+      lastSheetTrigger.focus({ preventScroll: true });
+    }
+    lastSheetTrigger = null;
+  }
+
+  function onSheetClick(ev) {
+    const actionEl = ev.target.closest('[data-action]');
+    if (!actionEl || !sheetEl.contains(actionEl)) return;
+    const action = actionEl.dataset.action;
+    if (action === 'dismiss-sheet') {
+      closeSheet({ restoreFocus: true });
+    } else if (action === 'confirm-close') {
+      closeSheet({ restoreFocus: false });
+      requestClosed(true);
+      const reopen = closeCardEl && closeCardEl.querySelector('.reopen-btn');
+      if (reopen) reopen.focus({ preventScroll: true });
+    }
+  }
+  sheetEl.addEventListener('click', onSheetClick);
+
+  function onKeyDown(ev) {
+    if (ev.key === 'Escape' && sheetOpen) {
+      ev.preventDefault();
+      closeSheet({ restoreFocus: true });
+    }
+  }
+
+  document.addEventListener('keydown', onKeyDown);
+
+  // ---------- saving ----------
+
+  function scheduleFlush(delay = 400) {
+    if (s.timer) clearTimeout(s.timer);
+    s.timer = setTimeout(() => {
+      s.timer = 0;
+      flushPending();
+    }, delay);
+  }
+
+  function flushPending() {
+    if (!s.alive) return;
+    if (s.timer) {
+      clearTimeout(s.timer);
+      s.timer = 0;
+    }
+    const keys = Object.keys(s.pending);
+    const hasClosed = s.pendingClosed !== undefined;
+    if (!keys.length && !hasClosed) return;
+    if (s.inFlight) {
+      scheduleFlush(250);
+      return;
+    }
+    const reqDate = s.date;
+    const values = s.pending;
+    const closedChange = s.pendingClosed;
+    s.pending = {};
+    s.pendingClosed = undefined;
+    const payload = {};
+    if (keys.length) payload.values = values;
+    if (hasClosed) payload.closed = closedChange;
+
+    if (isOffline() || getQueued(reqDate)) {
+      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined);
+      setStatus('offline');
+      if (!isOffline()) flushQueue();
+      return;
+    }
+
+    s.inFlight = true;
+    setStatus('saving');
+    api.putDay(reqDate, payload).then((res) => {
+      s.inFlight = false;
+      s.seq += 1;
+      if (res && res.date === reqDate) {
+        saveDayCache(reqDate, res);
+        announceSynced(reqDate, res);
+      }
+      if (!s.alive) return;
+      if (s.date === reqDate && res) {
+        applyDayMeta(res);
+        refreshScores();
+        const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+        if (more) {
+          setStatus('saving');
+          scheduleFlush(400);
+        } else if (getQueued(reqDate)) {
+          setStatus('offline');
+          flushQueue();
+        } else {
+          setStatus('saved');
+        }
+      }
+    }).catch(() => {
+      s.inFlight = false;
+      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined);
+      if (!s.alive) return;
+      setStatus('offline');
+      const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+      if (s.date === reqDate && more) scheduleFlush(400);
+    });
+  }
+
+  // ---------- editing ----------
+
+  function applyChange(itemId, value) {
+    const item = itemsById.get(itemId);
+    if (!item) return;
+    const next = value === undefined ? null : value;
+    const prev = s.values[itemId] === undefined ? null : s.values[itemId];
+    if (valuesEqual(prev, next)) return;
+    if (next === null) delete s.values[itemId];
+    else s.values[itemId] = next;
+    s.values = { ...s.values };
+    s.pending[itemId] = next;
+    syncControl(item, s.values[itemId]);
+    refreshAllDots();
+    refreshAllDone();
+    setStatus(isOffline() ? 'offline' : 'saving');
+    scheduleFlush(400);
+  }
+
+  function requestClosed(value) {
+    const next = Boolean(value);
+    if (s.closed === next && s.pendingClosed === undefined) return;
+    s.closed = next;
+    s.pendingClosed = next;
+    setStatus(isOffline() ? 'offline' : 'saving');
+    refreshCloseCard();
+    flushPending();
+  }
+
+  function toggleSection(btn) {
+    const sec = btn.closest('.section');
+    if (!sec) return;
+    const id = sec.dataset.section;
+    const nextCollapsed = sec.dataset.collapsed !== 'true';
+    sec.dataset.collapsed = String(nextCollapsed);
+    btn.setAttribute('aria-expanded', String(!nextCollapsed));
+    s.collapsed[id] = nextCollapsed;
+    writeCollapsed(s.collapsed);
+  }
+
+  function allDone(sectionId) {
+    const group = groups.find((g) => g.id === sectionId);
+    if (!group) return;
+    for (const item of group.items) {
+      if (item.type === 'bool') {
+        if (s.values[item.id] !== true) applyChange(item.id, true);
+      } else if (item.type === 'checklist') {
+        const opts = item.options || [];
+        if (!opts.length) continue;
+        const cur = s.values[item.id] && typeof s.values[item.id] === 'object' ? { ...s.values[item.id] } : {};
+        let changed = false;
+        for (const o of opts) {
+          if (cur[o.id] !== true) {
+            cur[o.id] = true;
+            changed = true;
+          }
+        }
+        if (changed) applyChange(item.id, cur);
+      }
+    }
+  }
+
+  // ---------- events ----------
+
+  function onClick(ev) {
+    const actionEl = ev.target.closest('[data-action]');
+    if (!actionEl || !screenEl.contains(actionEl)) return;
+    const action = actionEl.dataset.action;
+
+    if (action === 'prev-day') {
+      location.hash = `#/today/${addDaysISO(s.date, -1)}`;
+      return;
+    }
+    if (action === 'next-day') {
+      if (s.date < todayISO()) location.hash = `#/today/${addDaysISO(s.date, 1)}`;
+      return;
+    }
+    if (action === 'go-today') {
+      location.hash = `#/today/${todayISO()}`;
+      return;
+    }
+    if (action === 'toggle-section') {
+      toggleSection(actionEl);
+      return;
+    }
+    if (action === 'all-done') {
+      const sec = actionEl.closest('.section');
+      if (sec) allDone(sec.dataset.section);
+      return;
+    }
+    if (action === 'toggle-off') {
+      const row = actionEl.closest('.off-row');
+      const body = row && row.querySelector('.off-body');
+      if (!row || !body) return;
+      const expanded = row.dataset.expanded !== 'true';
+      row.dataset.expanded = String(expanded);
+      actionEl.setAttribute('aria-expanded', String(expanded));
+      body.hidden = !expanded;
+      return;
+    }
+    if (action === 'open-close-sheet') {
+      openCloseSheet(actionEl);
+      return;
+    }
+    if (action === 'reopen-day') {
+      requestClosed(false);
+      const closeBtn = closeCardEl && closeCardEl.querySelector('.close-btn');
+      if (closeBtn) closeBtn.focus({ preventScroll: true });
+      return;
+    }
+
+    const itemEl = actionEl.closest('.item');
+    const item = itemEl ? itemsById.get(itemEl.dataset.item) : null;
+    if (!item) return;
+
+    switch (action) {
+      case 'toggle-bool': {
+        // unset → done → missed → unset
+        const cur = s.values[item.id];
+        const next = cur === true ? false : cur === false ? null : true;
+        applyChange(item.id, next);
+        break;
+      }
+      case 'toggle-chip': {
+        const cur = s.values[item.id] && typeof s.values[item.id] === 'object' ? { ...s.values[item.id] } : {};
+        const opt = actionEl.dataset.option;
+        cur[opt] = cur[opt] !== true;
+        applyChange(item.id, cur);
+        break;
+      }
+      case 'now': {
+        applyChange(item.id, nowHM());
+        break;
+      }
+      case 'set-level': {
+        // Only the tapped meal is written; other meals stay unset unless they
+        // already have a value.
+        const cur = s.values[item.id] && typeof s.values[item.id] === 'object' && !Array.isArray(s.values[item.id]) ? s.values[item.id] : {};
+        const next = { ...cur };
+        next[actionEl.dataset.meal] = actionEl.dataset.level;
+        applyChange(item.id, next);
+        break;
+      }
+      case 'set-choice': {
+        applyChange(item.id, actionEl.dataset.option);
+        break;
+      }
+      case 'set-scale': {
+        const n = Number(actionEl.dataset.value);
+        applyChange(item.id, s.values[item.id] === n ? null : n);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function onChange(ev) {
+    const t = ev.target;
+    if (!t || !t.matches || !t.matches('.time-input')) return;
+    const itemEl = t.closest('.item');
+    const item = itemEl ? itemsById.get(itemEl.dataset.item) : null;
+    if (!item) return;
+    const v = t.value ? t.value.slice(0, 5) : null;
+    applyChange(item.id, v);
+  }
+
+  function onInput(ev) {
+    const t = ev.target;
+    if (!t || !t.matches || !t.matches('.text-input')) return;
+    const itemEl = t.closest('.item');
+    const item = itemEl ? itemsById.get(itemEl.dataset.item) : null;
+    if (!item) return;
+    const raw = t.value;
+    applyChange(item.id, raw.trim() === '' ? null : raw);
+  }
+
+  function onFocusOut(ev) {
+    const t = ev.target;
+    if (t && t.matches && t.matches('.text-input') && !s.inFlight && (Object.keys(s.pending).length || s.pendingClosed !== undefined)) {
+      flushPending();
+    }
+  }
+
+  screenEl.addEventListener('click', onClick);
+  screenEl.addEventListener('change', onChange);
+  screenEl.addEventListener('input', onInput);
+  screenEl.addEventListener('focusout', onFocusOut);
+
+  // ---------- queue events (offline retries + flushes) ----------
+
+  const unsubscribe = subscribeQueue((ev) => {
+    if (!s.alive) return;
+    if (ev.type === 'synced' && ev.date === s.date && ev.response) {
+      const res = ev.response;
+      s.seq += 1;
+      saveDayCache(s.date, res);
+      s.scores = res.scores || s.scores;
+      s.overall = res.overall || s.overall;
+      s.updatedAt = res.updated_at || s.updatedAt;
+      if (s.pendingClosed === undefined && !s.inFlight) s.closed = Boolean(res.closed);
+      if (!s.inFlight) applyServerValues(res.values || {});
+      refreshScores();
+      if (!s.inFlight && !Object.keys(s.pending).length && s.pendingClosed === undefined && !getQueued(s.date)) setStatus('saved');
+    } else if (ev.type === 'queued' && ev.date === s.date) {
+      setStatus('offline');
+    } else if (ev.type === 'changed' && s.status === 'offline') {
+      setStatus('offline');
+    }
+  });
+
+  // ---------- initial state + first load ----------
+
+  setStatus(queuedAtStart ? 'offline' : 'idle');
+  refreshAllDone();
+  refreshCloseCard();
+
+  const seqAtFetch = s.seq;
+  api.getDay(date).then((day) => {
+    if (!s.alive) return;
+    if (s.seq !== seqAtFetch) return; // a save finished after this request started
+    if (!day || day.date !== date) return;
+    saveDayCache(date, day);
+    s.scores = day.scores || {};
+    s.overall = day.overall || { status: 'none', score: null };
+    if (day.updated_at) s.updatedAt = day.updated_at;
+    const q = getQueued(date);
+    if (q) {
+      s.closed = typeof q.closed === 'boolean' ? q.closed : Boolean(day.closed);
+    } else if (s.pendingClosed === undefined) {
+      s.closed = Boolean(day.closed);
+    }
+    refreshScores();
+    if (q) {
+      setStatus('offline');
+      return;
+    }
+    const busy = s.inFlight || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+    if (!s.inFlight) applyServerValues(day.values || {});
+    else refreshAllDots();
+    if (!busy) setStatus(day.updated_at ? 'saved' : 'idle');
+  }).catch(() => {
+    if (!s.alive) return;
+    setStatus('offline');
+  });
+
+  if (queuedAtStart) flushQueue();
+
+  // ---------- cleanup ----------
+
+  return function cleanup() {
+    if (!s.alive) return;
+    s.alive = false;
+    if (s.timer) {
+      clearTimeout(s.timer);
+      s.timer = 0;
+    }
+    document.removeEventListener('keydown', onKeyDown);
+    if (sheetOpen) closeSheet({ restoreFocus: false });
+    sheetEl.remove();
+    unsubscribe();
+    const keys = Object.keys(s.pending);
+    const hasClosed = s.pendingClosed !== undefined;
+    if (keys.length || hasClosed) {
+      enqueue(s.date, keys.length ? s.pending : null, hasClosed ? s.pendingClosed : undefined);
+      s.pending = {};
+      s.pendingClosed = undefined;
+      if (!isOffline()) flushQueue();
+    }
+  };
+}

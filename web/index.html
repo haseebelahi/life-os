@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Life OS</title>
+  <meta name="description" content="A quiet daily check-in and colour-coded calendar for sleep, habits, meals, mood and more.">
+  <meta name="theme-color" content="#0b0b0e" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f2f2ef" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Life OS">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="icon-192.png" type="image/png" sizes="192x192">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <main id="main" class="main" tabindex="-1">
+      <div class="boot">
+        <div class="boot-mark" aria-hidden="true"></div>
+        <p>Loading Life OS…</p>
+      </div>
+    </main>
+
+    <nav class="tabbar" aria-label="Primary">
+      <a class="tab" data-tab="today" href="#/today">
+        <span class="tab-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <circle cx="12" cy="12" r="3.6"/>
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+          </svg>
+        </span>
+        <span>Today</span>
+      </a>
+      <a class="tab" data-tab="calendar" href="#/calendar">
+        <span class="tab-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <rect x="3.5" y="4.8" width="17" height="15.7" rx="3.2"/>
+            <path d="M3.5 9.8h17M8.2 2.8v3.8M15.8 2.8v3.8"/>
+            <path d="M8 14h2.2M13.8 14H16M8 17.4h2.2" stroke-width="1.8"/>
+          </svg>
+        </span>
+        <span>Calendar</span>
+      </a>
+      <a class="tab" data-tab="insights" href="#/insights">
+        <span class="tab-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <path d="M5.5 20v-7.5M12 20V4.5M18.5 20v-10"/>
+          </svg>
+        </span>
+        <span>Insights</span>
+      </a>
+    </nav>
+  </div>
+  <noscript>
+    <div class="noscript">Life OS needs JavaScript enabled.</div>
+  </noscript>
+</body>
+</html>

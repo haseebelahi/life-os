@@ -1,0 +1,211 @@
+{
+  "weekend_days": ["sat", "sun"],
+  "items": [
+    {
+      "id": "bedtime",
+      "label": "Slept at",
+      "section": "morning",
+      "type": "time",
+      "target": "23:30",
+      "note": "previous night",
+      "rule": {
+        "kind": "time_max",
+        "green_max": "23:30",
+        "yellow_max": "00:15",
+        "wrap_before": "12:00"
+      },
+      "weekend": {
+        "target": "00:30",
+        "rule": {
+          "kind": "time_max",
+          "green_max": "00:30",
+          "yellow_max": "01:00",
+          "wrap_before": "12:00"
+        }
+      }
+    },
+    {
+      "id": "wake",
+      "label": "Wake up",
+      "section": "morning",
+      "type": "time",
+      "target": "07:00",
+      "rule": {
+        "kind": "time_max",
+        "green_max": "07:15",
+        "yellow_max": "07:45"
+      },
+      "weekend": {
+        "target": "08:30",
+        "rule": {
+          "kind": "time_max",
+          "green_max": "08:45",
+          "yellow_max": "09:30"
+        }
+      }
+    },
+    {
+      "id": "work_start",
+      "label": "Work start",
+      "section": "morning",
+      "type": "time",
+      "target": "09:00",
+      "rule": {
+        "kind": "time_max",
+        "green_max": "09:15",
+        "yellow_max": "09:45"
+      },
+      "weekend": "off"
+    },
+    {
+      "id": "vitamins",
+      "label": "Vitamins",
+      "section": "morning",
+      "type": "bool",
+      "rule": {
+        "kind": "bool",
+        "true": "green",
+        "false": "red"
+      }
+    },
+    {
+      "id": "physio",
+      "label": "Physio exercises",
+      "section": "morning",
+      "type": "checklist",
+      "active_from": "2026-11-20",
+      "options": [
+        { "id": "stretch", "label": "Stretch" },
+        { "id": "strengthen", "label": "Strength" }
+      ],
+      "rule": {
+        "kind": "checklist_count",
+        "green_min": 2,
+        "yellow_min": 1
+      }
+    },
+    {
+      "id": "work_end",
+      "label": "Work end",
+      "section": "day",
+      "type": "time",
+      "target": "17:30",
+      "rule": {
+        "kind": "time_range",
+        "green": [["17:00", "18:00"]],
+        "yellow": [["16:30", "16:59"], ["18:01", "18:45"]]
+      },
+      "weekend": "off"
+    },
+    {
+      "id": "water",
+      "label": "Water",
+      "section": "day",
+      "type": "checklist",
+      "options": [
+        { "id": "glass_1", "label": "Glass 1" },
+        { "id": "glass_2", "label": "Glass 2" },
+        { "id": "glass_3", "label": "Glass 3" },
+        { "id": "glass_4", "label": "Glass 4" }
+      ],
+      "rule": {
+        "kind": "checklist_count",
+        "green_min": 4,
+        "yellow_min": 3
+      }
+    },
+    {
+      "id": "sugar",
+      "label": "Sugar",
+      "section": "day",
+      "type": "meal_levels",
+      "meals": [
+        { "id": "breakfast", "label": "Breakfast" },
+        { "id": "lunch", "label": "Lunch" },
+        { "id": "dinner", "label": "Dinner" },
+        { "id": "snacks", "label": "Snacks" }
+      ],
+      "levels": [
+        { "id": "none", "label": "None" },
+        { "id": "some", "label": "Some" },
+        { "id": "heavy", "label": "Heavy" }
+      ],
+      "rule": {
+        "kind": "points_sum",
+        "level_points": { "none": 0, "some": 1, "heavy": 2 },
+        "green_max": 2,
+        "yellow_max": 4
+      }
+    },
+    {
+      "id": "workout",
+      "label": "Workout",
+      "section": "evening",
+      "type": "bool",
+      "rule": {
+        "kind": "bool",
+        "true": "green",
+        "false": "red"
+      }
+    },
+    {
+      "id": "family_time",
+      "label": "Family time",
+      "section": "evening",
+      "type": "choice",
+      "options": [
+        { "id": "none", "label": "None" },
+        { "id": "some", "label": "Some" },
+        { "id": "good", "label": "Good" }
+      ],
+      "rule": {
+        "kind": "choice",
+        "green": ["good"],
+        "yellow": ["some"],
+        "red": ["none"]
+      }
+    },
+    {
+      "id": "stress",
+      "label": "Stress",
+      "section": "reflection",
+      "type": "scale",
+      "min": 1,
+      "max": 5,
+      "low_label": "calm",
+      "high_label": "overwhelmed",
+      "scored": false,
+      "rule": { "kind": "unscored" }
+    },
+    {
+      "id": "energy",
+      "label": "Energy",
+      "section": "reflection",
+      "type": "scale",
+      "min": 1,
+      "max": 5,
+      "low_label": "drained",
+      "high_label": "great",
+      "scored": false,
+      "rule": { "kind": "unscored" }
+    },
+    {
+      "id": "mood",
+      "label": "Mood",
+      "section": "reflection",
+      "type": "scale",
+      "min": 1,
+      "max": 5,
+      "scored": false,
+      "rule": { "kind": "unscored" }
+    },
+    {
+      "id": "note",
+      "label": "Note",
+      "section": "reflection",
+      "type": "text",
+      "scored": false,
+      "rule": { "kind": "unscored" }
+    }
+  ]
+}
