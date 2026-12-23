@@ -1,6 +1,6 @@
 // Calendar screen: month heatmap + item selector + 30-day habit strip.
 
-import { api } from './api.js';
+import { api, userKey } from './api.js';
 import { esc } from './util.js';
 import {
   todayISO,
@@ -22,7 +22,6 @@ import {
 import { isItemActive, normalizeStatus, overallStatus, pctText, statusWord } from './status.js';
 import { ICON } from './icons.js';
 
-const CAL_SELECTION_KEY = 'lifeos.calSelected.v1';
 const MONTH_CACHE_LIMIT = 24;
 
 const monthCache = new Map(); // monthKey -> Map(date -> day)
@@ -31,7 +30,9 @@ let selectedKey = readSelection();
 
 function readSelection() {
   try {
-    const v = localStorage.getItem(CAL_SELECTION_KEY);
+    const key = userKey('calSelected.v1');
+    if (!key) return 'overall';
+    const v = localStorage.getItem(key);
     return v && typeof v === 'string' ? v : 'overall';
   } catch {
     return 'overall';
@@ -40,8 +41,17 @@ function readSelection() {
 
 function writeSelection(key) {
   try {
-    localStorage.setItem(CAL_SELECTION_KEY, key);
+    const storageKey = userKey('calSelected.v1');
+    if (storageKey) localStorage.setItem(storageKey, key);
   } catch { /* ignore */ }
+}
+
+// Called when the signed-in user changes: drop all in-memory data and reload
+// the (namespaced) saved selection for the new user.
+export function resetCalendarState() {
+  monthCache.clear();
+  stripCache = null;
+  selectedKey = readSelection();
 }
 
 function cacheMonth(key, map) {

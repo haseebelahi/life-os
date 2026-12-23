@@ -1,11 +1,9 @@
 // Insights screen: logged-days summary, completion bars, inline SVG trend chart.
 
-import { api } from './api.js';
+import { api, userKey, queueSize } from './api.js';
 import { esc, clamp } from './util.js';
 import { todayISO, addDaysISO, rangeISO, parseISO, formatShort } from './dates.js';
 import { isItemActive, normalizeStatus } from './status.js';
-
-const PERIOD_KEY = 'lifeos.insightsPeriod.v1';
 
 const SERIES_DEFS = [
   { id: 'stress', label: 'Stress', colorVar: '--series-stress' },
@@ -15,9 +13,16 @@ const SERIES_DEFS = [
 
 const cache = new Map(); // period -> days[]
 
+// Drop cached range data when the signed-in user changes.
+export function resetInsightsCache() {
+  cache.clear();
+}
+
 function readPeriod() {
   try {
-    const v = Number(localStorage.getItem(PERIOD_KEY));
+    const key = userKey('insightsPeriod.v1');
+    if (!key) return 30;
+    const v = Number(localStorage.getItem(key));
     return v === 7 || v === 30 ? v : 30;
   } catch {
     return 30;
@@ -26,7 +31,8 @@ function readPeriod() {
 
 function writePeriod(p) {
   try {
-    localStorage.setItem(PERIOD_KEY, String(p));
+    const key = userKey('insightsPeriod.v1');
+    if (key) localStorage.setItem(key, String(p));
   } catch { /* ignore */ }
 }
 
@@ -160,7 +166,7 @@ function buildChart(series, dates) {
   return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Line chart of stress, energy and mood over the last ${n} days" preserveAspectRatio="xMidYMid meet">${parts.join('')}</svg>`;
 }
 
-function summaryHtml(summary, period, startISO) {
+function summaryHtml(summary, period, startISO, ctx) {
   const { logged, total, items, series, dates } = summary;
   const loggedPct = total ? Math.round((logged / total) * 100) : 0;
   const endISO = addDaysISO(startISO, Math.max(0, total - 1));
@@ -211,7 +217,13 @@ function summaryHtml(summary, period, startISO) {
   </section>`
     : '';
 
-  return streakCard + chartCard + completionCard;
+  const accountCard = ctx && ctx.multi && ctx.user
+    ? `<section class="card card-pad account-card" aria-label="Account">
+        <p class="account-line">Checking in as <strong>${esc(ctx.user.name)}</strong><span class="account-sep" aria-hidden="true"> · </span><button type="button" class="account-switch" data-action="switch-user">Switch user</button></p>
+      </section>`
+    : '';
+
+  return streakCard + chartCard + completionCard + accountCard;
 }
 
 export function renderInsights(root, { ctx }) {
@@ -223,6 +235,91 @@ export function renderInsights(root, { ctx }) {
   root.innerHTML = '<section class="screen insights-screen"></section>';
   const screenEl = root.firstElementChild;
 
+  // Switch-user confirm sheet (mounted on <body> so position: fixed is
+  // viewport-relative regardless of the screen's enter animation).
+  const sheetEl = document.createElement('div');
+  sheetEl.className = 'sheet-layer';
+  sheetEl.dataset.role = 'sheet';
+  sheetEl.hidden = true;
+  document.body.appendChild(sheetEl);
+  let sheetOpen = false;
+  let switching = false;
+  let lastSwitchTrigger = null;
+
+  function sheetHtml() {
+    const name = ctx && ctx.user ? ctx.user.name : '';
+    const unsent = queueSize();
+    const warn = unsent > 0
+      ? `<p class="sheet-warn" data-role="unsent-warning">${unsent} unsent ${unsent === 1 ? 'change' : 'changes'} for ${esc(name)} couldn't be sent yet. ${unsent === 1 ? "It'll be" : "They'll be"} kept on this device and synced next time ${esc(name)} signs in here.</p>`
+      : '';
+    return `<div class="sheet-scrim" data-action="dismiss-sheet"></div>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-grab" aria-hidden="true"></div>
+        <h2 class="sheet-title" id="sheet-title">Switch user?</h2>
+        <p class="sheet-text">You'll go back to the picker, and ${esc(name)} will need their PIN to check in again.</p>
+        ${warn}
+        <div class="sheet-actions">
+          <button type="button" class="sheet-btn sheet-btn-ghost" data-action="dismiss-sheet">Cancel</button>
+          <button type="button" class="sheet-btn sheet-btn-primary" data-action="confirm-switch">Switch user</button>
+        </div>
+      </div>`;
+  }
+
+  function openSwitchSheet(trigger) {
+    if (!ctx || !ctx.multi || !ctx.user) return;
+    lastSwitchTrigger = trigger || null;
+    sheetEl.innerHTML = sheetHtml();
+    sheetEl.hidden = false;
+    sheetOpen = true;
+    document.body.classList.add('sheet-open');
+    const primary = sheetEl.querySelector('.sheet-btn-primary');
+    if (primary) primary.focus({ preventScroll: true });
+  }
+
+  function closeSwitchSheet({ restoreFocus = false } = {}) {
+    if (!sheetOpen) return;
+    sheetOpen = false;
+    sheetEl.hidden = true;
+    sheetEl.innerHTML = '';
+    document.body.classList.remove('sheet-open');
+    if (restoreFocus && lastSwitchTrigger && document.contains(lastSwitchTrigger)) {
+      lastSwitchTrigger.focus({ preventScroll: true });
+    }
+    lastSwitchTrigger = null;
+  }
+
+  function onSheetClick(ev) {
+    const actionEl = ev.target.closest('[data-action]');
+    if (!actionEl || !sheetEl.contains(actionEl)) return;
+    const action = actionEl.dataset.action;
+    if (action === 'dismiss-sheet') {
+      closeSwitchSheet({ restoreFocus: true });
+    } else if (action === 'confirm-switch') {
+      if (switching) return;
+      switching = true;
+      actionEl.disabled = true;
+      actionEl.textContent = 'Switching…';
+      closeSwitchSheet({ restoreFocus: false });
+      try {
+        const p = ctx.signOut ? ctx.signOut() : null;
+        if (p && typeof p.then === 'function') {
+          p.catch(() => { switching = false; });
+        }
+      } catch {
+        switching = false;
+      }
+    }
+  }
+  sheetEl.addEventListener('click', onSheetClick);
+
+  function onKeyDown(ev) {
+    if (ev.key === 'Escape' && sheetOpen) {
+      ev.preventDefault();
+      closeSwitchSheet({ restoreFocus: true });
+    }
+  }
+  document.addEventListener('keydown', onKeyDown);
+
   function render() {
     if (!alive) return;
     const today = todayISO();
@@ -232,7 +329,7 @@ export function renderInsights(root, { ctx }) {
       content = '<div class="card card-pad"><p class="empty-note">Loading…</p></div>';
     } else {
       const summary = summarize(ctx, days, startISO, period);
-      content = `${error ? '<div class="notice">Offline — couldn\'t refresh insights data.</div>' : ''}${summaryHtml(summary, period, startISO)}`;
+      content = `${error ? '<div class="notice">Offline — couldn\'t refresh insights data.</div>' : ''}${summaryHtml(summary, period, startISO, ctx)}`;
     }
     screenEl.innerHTML = `<header class="page-head">
       <div class="page-head-text">
@@ -281,9 +378,13 @@ export function renderInsights(root, { ctx }) {
   }
 
   screenEl.addEventListener('click', (ev) => {
-    const target = ev.target.closest('[data-action="set-period"]');
-    if (!target || !screenEl.contains(target)) return;
-    setPeriod(Number(target.dataset.period));
+    const periodBtn = ev.target.closest('[data-action="set-period"]');
+    if (periodBtn && screenEl.contains(periodBtn)) {
+      setPeriod(Number(periodBtn.dataset.period));
+      return;
+    }
+    const switchBtn = ev.target.closest('[data-action="switch-user"]');
+    if (switchBtn && screenEl.contains(switchBtn)) openSwitchSheet(switchBtn);
   });
 
   render();
@@ -291,5 +392,9 @@ export function renderInsights(root, { ctx }) {
 
   return function cleanup() {
     alive = false;
+    document.removeEventListener('keydown', onKeyDown);
+    if (sheetOpen) closeSwitchSheet({ restoreFocus: false });
+    else document.body.classList.remove('sheet-open');
+    sheetEl.remove();
   };
 }

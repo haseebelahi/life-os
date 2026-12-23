@@ -1,4 +1,12 @@
-"""Life OS FastAPI application: JSON API under /api plus static web/ frontend."""
+"""Life OS FastAPI application: JSON API under /api plus static web/ frontend.
+
+Supports two modes:
+- single-user (no users.json): no auth, LIFEOS_ITEMS config resolution, all
+  rows belong to the implicit user id ``default`` — identical to v1.
+- multi-user (users.json via LIFEOS_USERS or config/users.json): session
+  tokens (Bearer) protect config/day/range, each user has their own items file
+  and their own rows in the database.
+"""
 
 from __future__ import annotations
 
@@ -10,10 +18,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, scoring
+from . import auth, config, db, scoring
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = PROJECT_ROOT / "web"
@@ -25,6 +34,8 @@ DEFAULT_TZ = "Asia/Karachi"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Validate users.json and every referenced items file before serving.
+    config.load_users()
     db.init_db()
     yield
 
@@ -53,6 +64,70 @@ def parse_date(value: str) -> date:
         return date.fromisoformat(value)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"Invalid date: {value!r}") from None
+
+
+# --- auth (multi-user mode) -------------------------------------------------
+
+
+def _bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    parts = authorization.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail="Not authenticated",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def require_auth(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Dependency for protected endpoints.
+
+    Single mode: no header needed, implicit user id "default".
+    Multi mode: valid ``Authorization: Bearer <token>`` required, else 401.
+    """
+    users = config.load_users()
+    if users is None:
+        return {
+            "mode": "single",
+            "user_id": db.DEFAULT_USER_ID,
+            "user": None,
+            "token": None,
+            "users": None,
+        }
+    token = _bearer_token(authorization)
+    if token is None:
+        raise _unauthorized()
+    user_id = auth.resolve_token(token)
+    if user_id is None:
+        raise _unauthorized()
+    user = next((entry for entry in users if entry["id"] == user_id), None)
+    if user is None:
+        raise _unauthorized()
+    return {
+        "mode": "multi",
+        "user_id": user_id,
+        "user": user,
+        "token": token,
+        "users": users,
+    }
+
+
+def _effective_config(ctx: dict[str, Any]) -> dict[str, Any]:
+    if ctx["mode"] == "multi":
+        return config.load_config(ctx["user"]["items_path"])
+    return config.load_config()
+
+
+def _public_user(user: dict[str, Any]) -> dict[str, str]:
+    return {"id": user["id"], "name": user["name"]}
 
 
 def day_response(
@@ -86,23 +161,96 @@ def health() -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/users")
+def get_users() -> dict[str, Any]:
+    users = config.load_users()
+    if users is None:
+        return {"mode": "single", "users": []}
+    pinned = db.users_with_pin()
+    return {
+        "mode": "multi",
+        "users": [
+            {"id": user["id"], "name": user["name"], "has_pin": user["id"] in pinned}
+            for user in users
+        ],
+    }
+
+
+@app.post("/api/session")
+def create_session(payload: Any = Body(...)):
+    users = config.load_users()
+    if users is None:
+        raise HTTPException(status_code=404, detail="Multi-user mode is not enabled")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+
+    user_id = payload.get("user_id")
+    pin = payload.get("pin")
+    if not isinstance(user_id, str) or not config.USER_ID_RE.fullmatch(user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="user_id must be a lowercase id ([a-z0-9_-]+)",
+        )
+    if not auth.is_valid_pin(pin):
+        raise HTTPException(status_code=400, detail="PIN must be exactly 4 digits")
+
+    user = next((entry for entry in users if entry["id"] == user_id), None)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Unknown user")
+
+    try:
+        auth.verify_or_claim_pin(user_id, pin)
+    except auth.PinLocked as exc:
+        return JSONResponse(
+            status_code=423,
+            content={
+                "detail": "Too many wrong PIN attempts",
+                "retry_after_seconds": exc.retry_after_seconds,
+            },
+        )
+    except auth.InvalidPin:
+        raise HTTPException(status_code=401, detail="Incorrect PIN") from None
+
+    token = auth.issue_session(user_id)
+    return {"token": token, "user": _public_user(user)}
+
+
+@app.get("/api/session")
+def get_session(ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+    if ctx["mode"] != "multi":
+        raise HTTPException(status_code=404, detail="Multi-user mode is not enabled")
+    return {"user": _public_user(ctx["user"])}
+
+
+@app.delete("/api/session")
+def delete_session(ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, bool]:
+    if ctx["mode"] != "multi":
+        raise HTTPException(status_code=404, detail="Multi-user mode is not enabled")
+    auth.revoke_token(ctx["token"])
+    return {"ok": True}
+
+
 @app.get("/api/config")
-def get_config() -> dict[str, Any]:
+def get_config(ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
     # Return every item plus weekend_days; the frontend decides visibility
     # using active_from/active_to and weekend overrides against the viewed date.
-    return config.load_config()
+    return _effective_config(ctx)
 
 
 @app.get("/api/day/{day}")
-def get_day(day: str) -> dict[str, Any]:
+def get_day(day: str, ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
     parse_date(day)
-    cfg = config.load_config()
-    values, updated_at, closed = db.get_day(day)
+    cfg = _effective_config(ctx)
+    values, updated_at, closed = db.get_day(day, user_id=ctx["user_id"])
     return day_response(day, cfg["items"], values, updated_at, closed, cfg["weekend_days"])
 
 
 @app.put("/api/day/{day}")
-def put_day(day: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+def put_day(
+    day: str,
+    payload: dict[str, Any] = Body(...),
+    ctx: dict[str, Any] = Depends(require_auth),
+) -> dict[str, Any]:
     parse_date(day)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
@@ -120,7 +268,7 @@ def put_day(day: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if closed is not None and not isinstance(closed, bool):
         raise HTTPException(status_code=400, detail='"closed" must be true or false')
 
-    cfg = config.load_config()
+    cfg = _effective_config(ctx)
     items = cfg["items"]
     if values is not None:
         known_ids = config.item_ids(items)
@@ -131,7 +279,9 @@ def put_day(day: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
                 detail=f"Unknown item id(s): {', '.join(unknown_ids)}",
             )
 
-    merged_values, updated_at, merged_closed = db.save_day(day, values, closed=closed)
+    merged_values, updated_at, merged_closed = db.save_day(
+        day, values, closed=closed, user_id=ctx["user_id"]
+    )
     return day_response(
         day, items, merged_values, updated_at, merged_closed, cfg["weekend_days"]
     )
@@ -141,6 +291,7 @@ def put_day(day: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
 def get_range(
     date_from: str = Query(..., alias="from"),
     to: str = Query(...),
+    ctx: dict[str, Any] = Depends(require_auth),
 ) -> dict[str, Any]:
     start = parse_date(date_from)
     end = parse_date(to)
@@ -153,11 +304,11 @@ def get_range(
             detail=f"Range too large: {count} days (max {MAX_RANGE_DAYS})",
         )
 
-    cfg = config.load_config()
+    cfg = _effective_config(ctx)
     items = cfg["items"]
     weekend_days = cfg["weekend_days"]
     today = current_today()
-    stored = db.get_days(start.isoformat(), end.isoformat())
+    stored = db.get_days(start.isoformat(), end.isoformat(), user_id=ctx["user_id"])
 
     days: list[dict[str, Any]] = []
     current = start

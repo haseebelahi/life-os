@@ -354,16 +354,19 @@ def test_db_uses_wal_and_single_days_table(tmp_path, monkeypatch):
         mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
         tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         columns = [row[1] for row in conn.execute("PRAGMA table_info(days)")]
-        row = conn.execute("SELECT date, values_json, updated_at, closed FROM days").fetchone()
+        row = conn.execute(
+            "SELECT user_id, date, values_json, updated_at, closed FROM days"
+        ).fetchone()
     finally:
         conn.close()
     assert mode.lower() == "wal"
     assert "days" in tables
-    assert columns == ["date", "values_json", "updated_at", "closed"]
-    assert row[0] == DAY
-    assert row[1] == '{"vitamins":true}'
-    assert row[2]
-    assert row[3] == 0
+    assert columns == ["user_id", "date", "values_json", "updated_at", "closed"]
+    assert row[0] == "default"
+    assert row[1] == DAY
+    assert row[2] == '{"vitamins":true}'
+    assert row[3]
+    assert row[4] == 0
 
 
 # --- v1.1: closed days ------------------------------------------------------
@@ -695,11 +698,13 @@ def test_migrates_old_db_without_closed_column(tmp_path, monkeypatch):
     conn = sqlite3.connect(path)
     try:
         columns = [row[1] for row in conn.execute("PRAGMA table_info(days)")]
-        closed = conn.execute("SELECT closed FROM days WHERE date = ?", (FRIDAY,)).fetchone()[0]
+        migrated = conn.execute(
+            "SELECT user_id, closed FROM days WHERE date = ?", (FRIDAY,)
+        ).fetchone()
     finally:
         conn.close()
-    assert columns == ["date", "values_json", "updated_at", "closed"]
-    assert closed == 0
+    assert columns == ["user_id", "date", "values_json", "updated_at", "closed"]
+    assert migrated == ("default", 0)
 
 
 # --- v1.2: weekends ----------------------------------------------------------

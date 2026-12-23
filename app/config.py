@@ -1,23 +1,31 @@
-"""Load item definitions and app config from a JSON config file.
+"""Load item definitions and app config from JSON config files.
 
-Resolution order:
+Single-user items resolution order:
   1. explicit ``path`` argument (used by tests)
   2. env ``LIFEOS_ITEMS``
   3. ``config/items.json`` if it exists (personal config, not committed)
   4. ``config/items.example.json``
+
+Multi-user (v2): users are loaded from env ``LIFEOS_USERS`` or
+``config/users.json`` if it exists. Each user's ``items`` path is resolved
+relative to the directory of that users file. With no users file the app runs
+in single-user mode exactly like v1.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ITEMS_PATH = PROJECT_ROOT / "config" / "items.json"
 EXAMPLE_ITEMS_PATH = PROJECT_ROOT / "config" / "items.example.json"
+USERS_PATH = PROJECT_ROOT / "config" / "users.json"
 DEFAULT_WEEKEND_DAYS = ["sat", "sun"]
 WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+USER_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 
 
 def resolve_config_path(path: str | Path | None = None) -> Path:
@@ -68,3 +76,83 @@ def load_weekend_days(path: str | Path | None = None) -> list[str]:
 
 def item_ids(items: list[dict]) -> set[str]:
     return {item["id"] for item in items}
+
+
+# --- multi-user config (v2) -------------------------------------------------
+
+
+def resolve_users_path(path: str | Path | None = None) -> Path | None:
+    """Return the users.json path, or None in single-user mode."""
+    if path is not None:
+        return Path(path).expanduser()
+    env_path = os.environ.get("LIFEOS_USERS")
+    if env_path:
+        return Path(env_path).expanduser()
+    if USERS_PATH.exists():
+        return USERS_PATH
+    return None
+
+
+def load_users(path: str | Path | None = None) -> list[dict] | None:
+    """Return validated users (with resolved items paths), or None if single mode.
+
+    Every user needs a unique lowercase id, a non-empty name and an existing,
+    valid items file resolved relative to the users file. Any problem raises a
+    clear ValueError (also surfaced at startup).
+    """
+    source = resolve_users_path(path)
+    if source is None:
+        return None
+    try:
+        with source.open(encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        raise ValueError(f"users config file not found: {source}") from None
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"users config {source} is not valid JSON: {exc}") from None
+
+    if not isinstance(data, dict) or not isinstance(data.get("users"), list) or not data["users"]:
+        raise ValueError(f'users config {source}: expected a non-empty "users" list')
+
+    users: list[dict] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(data["users"]):
+        if not isinstance(entry, dict):
+            raise ValueError(f"users config {source}: user #{index + 1} must be an object")
+        user_id = entry.get("id")
+        name = entry.get("name")
+        items = entry.get("items")
+        if not isinstance(user_id, str) or not USER_ID_RE.fullmatch(user_id):
+            raise ValueError(
+                f"users config {source}: invalid user id {user_id!r} "
+                "(expected lowercase [a-z0-9_-]+)"
+            )
+        if user_id in seen:
+            raise ValueError(f"users config {source}: duplicate user id {user_id!r}")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"users config {source}: user {user_id!r} needs a non-empty name")
+        if not isinstance(items, str) or not items.strip():
+            raise ValueError(f"users config {source}: user {user_id!r} needs an items file")
+        items_path = (source.parent / items).resolve()
+        if not items_path.is_file():
+            raise ValueError(
+                f"users config {source}: user {user_id!r} references a missing items file: "
+                f"{items_path}"
+            )
+        try:
+            load_config(items_path)
+        except Exception as exc:  # noqa: BLE001 - re-raise with user context
+            raise ValueError(
+                f"users config {source}: user {user_id!r} has an invalid items file "
+                f"{items_path}: {exc}"
+            ) from exc
+        seen.add(user_id)
+        users.append(
+            {
+                "id": user_id,
+                "name": name.strip(),
+                "items": items,
+                "items_path": str(items_path),
+            }
+        )
+    return users

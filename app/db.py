@@ -1,14 +1,21 @@
 """SQLite storage for Life OS (stdlib sqlite3, no ORM).
 
-Single table:
-  days(date TEXT PRIMARY KEY,
-       values_json TEXT NOT NULL,
-       updated_at TEXT NOT NULL,
-       closed INTEGER NOT NULL DEFAULT 0)
+v2 schema:
+  days(user_id TEXT NOT NULL, date TEXT NOT NULL, values_json TEXT NOT NULL,
+       updated_at TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
+       PRIMARY KEY (user_id, date))
+  pins(user_id TEXT PRIMARY KEY, salt BLOB, hash BLOB, set_at TEXT)
+  pin_failures(user_id TEXT PRIMARY KEY, count INTEGER, locked_until TEXT)
+  sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, created_at TEXT, last_seen TEXT)
 
 Only logged days have a row; an empty values dict on an open day deletes the
 row so that "unlogged" is represented consistently (values {}, updated_at
 null, closed false). A closed day keeps its row even with no values.
+
+Old v1 databases (date primary key, with or without a ``closed`` column) are
+migrated in one transaction to the v2 ``(user_id, date)`` schema. All migrated
+rows get the user id from LIFEOS_MIGRATE_USER, else the first user in
+users.json, else "default".
 """
 
 from __future__ import annotations
@@ -20,13 +27,49 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_DB_PATH = "data/lifeos.db"
+DEFAULT_USER_ID = "default"
 
-_CREATE_TABLE = (
+_CREATE_DAYS_V2 = (
     "CREATE TABLE IF NOT EXISTS days ("
-    "date TEXT PRIMARY KEY, "
+    "user_id TEXT NOT NULL, "
+    "date TEXT NOT NULL, "
     "values_json TEXT NOT NULL, "
     "updated_at TEXT NOT NULL, "
-    "closed INTEGER NOT NULL DEFAULT 0)"
+    "closed INTEGER NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (user_id, date))"
+)
+
+_CREATE_DAYS_NEW = (
+    "CREATE TABLE days_new ("
+    "user_id TEXT NOT NULL, "
+    "date TEXT NOT NULL, "
+    "values_json TEXT NOT NULL, "
+    "updated_at TEXT NOT NULL, "
+    "closed INTEGER NOT NULL DEFAULT 0, "
+    "PRIMARY KEY (user_id, date))"
+)
+
+_CREATE_PINS = (
+    "CREATE TABLE IF NOT EXISTS pins ("
+    "user_id TEXT PRIMARY KEY, "
+    "salt BLOB NOT NULL, "
+    "hash BLOB NOT NULL, "
+    "set_at TEXT NOT NULL)"
+)
+
+_CREATE_PIN_FAILURES = (
+    "CREATE TABLE IF NOT EXISTS pin_failures ("
+    "user_id TEXT PRIMARY KEY, "
+    "count INTEGER NOT NULL DEFAULT 0, "
+    "locked_until TEXT)"
+)
+
+_CREATE_SESSIONS = (
+    "CREATE TABLE IF NOT EXISTS sessions ("
+    "token_hash TEXT PRIMARY KEY, "
+    "user_id TEXT NOT NULL, "
+    "created_at TEXT NOT NULL, "
+    "last_seen TEXT NOT NULL)"
 )
 
 
@@ -45,19 +88,71 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
-def init_db() -> None:
-    """Create the DB file, parent directory and table; enable WAL mode.
+def _migrate_user_default(migrate_user: str | None = None) -> str:
+    if migrate_user:
+        return migrate_user
+    env_user = (os.environ.get("LIFEOS_MIGRATE_USER") or "").strip()
+    if env_user:
+        return env_user
+    from . import config  # local import avoids a module cycle
 
-    Existing databases created before v1.1 lack the ``closed`` column; add it
-    with ALTER TABLE (existing rows default to open).
+    users = config.load_users()
+    if users:
+        return users[0]["id"]
+    return DEFAULT_USER_ID
+
+
+def _ensure_auth_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(_CREATE_PINS)
+    conn.execute(_CREATE_PIN_FAILURES)
+    conn.execute(_CREATE_SESSIONS)
+    conn.commit()
+
+
+def init_db(migrate_user: str | None = None) -> None:
+    """Create/migrate the DB schema (days + auth tables); enable WAL mode.
+
+    - Missing ``days`` table -> create v2 schema.
+    - v1 ``days`` table (date PK, with or without ``closed``) -> one-transaction
+      migration to v2 ``(user_id, date)`` PK; existing rows are copied with
+      user id from LIFEOS_MIGRATE_USER, else the first users.json user, else
+      "default". Running again is a no-op (idempotent).
     """
     conn = connect()
     try:
-        with conn:
-            conn.execute(_CREATE_TABLE)
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(days)")}
-            if "closed" not in columns:
+        table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'days'"
+        ).fetchone()
+        if table is None:
+            conn.execute(_CREATE_DAYS_V2)
+            conn.commit()
+        else:
+            columns = [
+                row["name"] for row in conn.execute("PRAGMA table_info(days)").fetchall()
+            ]
+            if "user_id" not in columns:
+                user_id = _migrate_user_default(migrate_user)
+                has_closed = "closed" in columns
+                closed_expr = "closed" if has_closed else "0"
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("DROP TABLE IF EXISTS days_new")
+                    conn.execute(_CREATE_DAYS_NEW)
+                    conn.execute(
+                        "INSERT INTO days_new (user_id, date, values_json, updated_at, closed) "
+                        f"SELECT ?, date, values_json, updated_at, {closed_expr} FROM days",
+                        (user_id,),
+                    )
+                    conn.execute("DROP TABLE days")
+                    conn.execute("ALTER TABLE days_new RENAME TO days")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            elif "closed" not in columns:
                 conn.execute("ALTER TABLE days ADD COLUMN closed INTEGER NOT NULL DEFAULT 0")
+                conn.commit()
+        _ensure_auth_tables(conn)
     finally:
         conn.close()
 
@@ -78,12 +173,17 @@ def _loads(raw: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def get_day(date: str) -> tuple[dict, str | None, bool]:
+# --- days -------------------------------------------------------------------
+
+
+def get_day(date: str, user_id: str = DEFAULT_USER_ID) -> tuple[dict, str | None, bool]:
     """Return (values, updated_at, closed); unlogged -> ({}, None, False)."""
     conn = connect()
     try:
         row = conn.execute(
-            "SELECT values_json, updated_at, closed FROM days WHERE date = ?", (date,)
+            "SELECT values_json, updated_at, closed FROM days "
+            "WHERE user_id = ? AND date = ?",
+            (user_id, date),
         ).fetchone()
     finally:
         conn.close()
@@ -92,14 +192,16 @@ def get_day(date: str) -> tuple[dict, str | None, bool]:
     return _loads(row["values_json"]), row["updated_at"], bool(row["closed"])
 
 
-def get_days(start: str, end: str) -> dict[str, tuple[dict, str, bool]]:
-    """Return {date: (values, updated_at, closed)} for start <= date <= end."""
+def get_days(
+    start: str, end: str, user_id: str = DEFAULT_USER_ID
+) -> dict[str, tuple[dict, str, bool]]:
+    """Return {date: (values, updated_at, closed)} for one user's days in range."""
     conn = connect()
     try:
         rows = conn.execute(
             "SELECT date, values_json, updated_at, closed FROM days "
-            "WHERE date >= ? AND date <= ?",
-            (start, end),
+            "WHERE user_id = ? AND date >= ? AND date <= ?",
+            (user_id, start, end),
         ).fetchall()
     finally:
         conn.close()
@@ -114,8 +216,9 @@ def save_day(
     updates: dict | None = None,
     *,
     closed: bool | None = None,
+    user_id: str = DEFAULT_USER_ID,
 ) -> tuple[dict, str | None, bool]:
-    """Merge value updates and/or a closed flag into a stored day.
+    """Merge value updates and/or a closed flag into one user's stored day.
 
     - ``updates``: keys present overwrite; a None value deletes the key.
     - ``closed``: True/False sets the flag; None leaves it unchanged. Closing a
@@ -130,7 +233,8 @@ def save_day(
     try:
         with conn:
             row = conn.execute(
-                "SELECT values_json, closed FROM days WHERE date = ?", (date,)
+                "SELECT values_json, closed FROM days WHERE user_id = ? AND date = ?",
+                (user_id, date),
             ).fetchone()
             if row is not None:
                 values = _loads(row["values_json"])
@@ -150,18 +254,21 @@ def save_day(
                 is_closed = closed
 
             if not values and not is_closed:
-                conn.execute("DELETE FROM days WHERE date = ?", (date,))
+                conn.execute(
+                    "DELETE FROM days WHERE user_id = ? AND date = ?", (user_id, date)
+                )
                 return {}, None, False
 
             updated_at = _now_iso()
             conn.execute(
-                "INSERT INTO days (date, values_json, updated_at, closed) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(date) DO UPDATE SET "
+                "INSERT INTO days (user_id, date, values_json, updated_at, closed) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id, date) DO UPDATE SET "
                 "values_json = excluded.values_json, "
                 "updated_at = excluded.updated_at, "
                 "closed = excluded.closed",
                 (
+                    user_id,
                     date,
                     json.dumps(values, ensure_ascii=False, separators=(",", ":")),
                     updated_at,
@@ -169,5 +276,175 @@ def save_day(
                 ),
             )
             return values, updated_at, is_closed
+    finally:
+        conn.close()
+
+
+def clear_days(user_id: str = DEFAULT_USER_ID) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM days WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+# --- pins / sessions --------------------------------------------------------
+
+
+def get_pin(user_id: str) -> dict | None:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT user_id, salt, hash, set_at FROM pins WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row is not None else None
+
+
+def set_pin(user_id: str, salt: bytes, pin_hash: bytes, set_at: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO pins (user_id, salt, hash, set_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "salt = excluded.salt, hash = excluded.hash, set_at = excluded.set_at",
+                (user_id, sqlite3.Binary(salt), sqlite3.Binary(pin_hash), set_at),
+            )
+    finally:
+        conn.close()
+
+
+def has_pin(user_id: str) -> bool:
+    conn = connect()
+    try:
+        row = conn.execute("SELECT 1 FROM pins WHERE user_id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def users_with_pin() -> set[str]:
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT user_id FROM pins").fetchall()
+    finally:
+        conn.close()
+    return {row["user_id"] for row in rows}
+
+
+def delete_pin(user_id: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM pins WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+def get_pin_failures(user_id: str) -> tuple[int, str | None]:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT count, locked_until FROM pin_failures WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return 0, None
+    return int(row["count"]), row["locked_until"]
+
+
+def set_pin_failures(user_id: str, count: int, locked_until: str | None = None) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO pin_failures (user_id, count, locked_until) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "count = excluded.count, locked_until = excluded.locked_until",
+                (user_id, count, locked_until),
+            )
+    finally:
+        conn.close()
+
+
+def clear_pin_failures(user_id: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM pin_failures WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+def create_session(token_hash: str, user_id: str, created_at: str, last_seen: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO sessions (token_hash, user_id, created_at, last_seen) "
+                "VALUES (?, ?, ?, ?)",
+                (token_hash, user_id, created_at, last_seen),
+            )
+    finally:
+        conn.close()
+
+
+def get_session(token_hash: str) -> dict | None:
+    conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT token_hash, user_id, created_at, last_seen FROM sessions "
+            "WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row is not None else None
+
+
+def touch_session(token_hash: str, last_seen: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE sessions SET last_seen = ? WHERE token_hash = ?",
+                (last_seen, token_hash),
+            )
+    finally:
+        conn.close()
+
+
+def delete_session(token_hash: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+    finally:
+        conn.close()
+
+
+def delete_sessions_for_user(user_id: str) -> None:
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+
+
+def reset_user_auth(user_id: str) -> None:
+    """Delete a user's PIN, failure counter and all sessions (one transaction)."""
+    conn = connect()
+    try:
+        with conn:
+            conn.execute("DELETE FROM pins WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM pin_failures WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
     finally:
         conn.close()

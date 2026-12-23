@@ -341,19 +341,9 @@ def today_partial_values(rng: random.Random, day: date, cfg: dict) -> dict:
     return values
 
 
-def seed(db_arg: str, days: int, end: date, seed_value: int) -> dict[str, int]:
-    os.environ["LIFEOS_DB"] = db_arg
-    cfg = config.load_config()
-    db.init_db()
-
-    # Re-running regenerates the demo DB from scratch.
-    conn = db.connect()
-    try:
-        with conn:
-            conn.execute("DELETE FROM days")
-    finally:
-        conn.close()
-
+def seed_user(user_id: str, cfg: dict, days: int, end: date, seed_value: int) -> dict[str, int]:
+    """Replace one user's days in the demo DB using that user's items config."""
+    db.clear_days(user_id)
     rng = random.Random(seed_value)
     closed_rng = random.Random(seed_value + 1000)
     start = end - timedelta(days=days - 1)
@@ -364,7 +354,9 @@ def seed(db_arg: str, days: int, end: date, seed_value: int) -> dict[str, int]:
         iso = current.isoformat()
         if current == end:
             # Today stays open and partially filled so "in progress" is visible.
-            db.save_day(iso, today_partial_values(rng, current, cfg), closed=False)
+            db.save_day(
+                iso, today_partial_values(rng, current, cfg), closed=False, user_id=user_id
+            )
             stats["logged"] += 1
         elif rng.random() < 0.10:
             # ~10% not logged.
@@ -373,7 +365,7 @@ def seed(db_arg: str, days: int, end: date, seed_value: int) -> dict[str, int]:
             values = make_day_values(rng, current, cfg)
             # ~85% of logged past days are closed (night check-in); the rest stay open.
             closed = closed_rng.random() < 0.85
-            db.save_day(iso, values, closed=closed)
+            db.save_day(iso, values, closed=closed, user_id=user_id)
             stats["logged"] += 1
             if closed:
                 stats["closed"] += 1
@@ -384,22 +376,70 @@ def seed(db_arg: str, days: int, end: date, seed_value: int) -> dict[str, int]:
     return stats
 
 
+def seed(
+    db_arg: str,
+    days: int,
+    end: date,
+    seed_value: int,
+    user_id: str | None = None,
+) -> list[tuple[str, dict[str, int]]]:
+    """Seed the demo DB.
+
+    Multi-user mode (users.json present): seeds every configured user from their
+    own items file, or only ``user_id`` when given, replacing only those users'
+    rows. Single-user mode: seeds ``user_id`` or implicit "default" using the
+    normal items config resolution.
+    """
+    os.environ["LIFEOS_DB"] = db_arg
+    users = config.load_users()
+    if users is not None and user_id is not None:
+        if user_id not in {u["id"] for u in users}:
+            known = ", ".join(u["id"] for u in users)
+            raise SystemExit(f"error: unknown user id {user_id!r} (configured users: {known})")
+    if users is None and user_id is not None and not config.USER_ID_RE.fullmatch(user_id):
+        raise SystemExit(
+            f"error: invalid user id {user_id!r} (expected lowercase [a-z0-9_-]+)"
+        )
+    db.init_db()
+
+    results: list[tuple[str, dict[str, int]]] = []
+    if users is not None:
+        for index, user in enumerate(users):
+            if user_id is not None and user["id"] != user_id:
+                continue
+            cfg = config.load_config(user["items_path"])
+            stats = seed_user(user["id"], cfg, days, end, seed_value + index * 1000)
+            results.append((user["id"], stats))
+    else:
+        target_user = user_id or db.DEFAULT_USER_ID
+        cfg = config.load_config()
+        stats = seed_user(target_user, cfg, days, end, seed_value)
+        results.append((target_user, stats))
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Seed fake Life OS demo data")
     parser.add_argument("--db", default="data/demo.db", help="SQLite DB path")
     parser.add_argument("--days", type=int, default=75, help="Number of days ending today")
     parser.add_argument("--end", default=TODAY.isoformat(), help="Last date (YYYY-MM-DD), default today")
     parser.add_argument("--seed", type=int, default=15, help="Random seed")
+    parser.add_argument(
+        "--user",
+        default=None,
+        help="Seed only this user id (single-user mode tags rows with this id)",
+    )
     args = parser.parse_args()
 
     end = date.fromisoformat(args.end)
-    stats = seed(args.db, args.days, end, args.seed)
+    results = seed(args.db, args.days, end, args.seed, user_id=args.user)
     start = end - timedelta(days=args.days - 1)
-    print(
-        f"Seeded {stats['logged']} logged days ({stats['skipped']} not logged; "
-        f"{stats['closed']} past closed, {stats['open_past']} past open; today open) "
-        f"from {start.isoformat()} to {end.isoformat()} into {args.db}"
-    )
+    for target_user, stats in results:
+        print(
+            f"Seeded {stats['logged']} logged days ({stats['skipped']} not logged; "
+            f"{stats['closed']} past closed, {stats['open_past']} past open; today open) "
+            f"from {start.isoformat()} to {end.isoformat()} into {args.db} for user {target_user}"
+        )
 
 
 if __name__ == "__main__":

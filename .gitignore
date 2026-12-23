@@ -1,5 +1,8 @@
 # Private / local-only files (never commit)
 config/items.json
+config/items-*.json
+!config/items-*.example.json
+config/users.json
 SPEC.md
 /screenshots/
 .DS_Store

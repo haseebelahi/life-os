@@ -1,6 +1,6 @@
 # Life OS
 
-A private, single-user daily check-in and colour-coded habit calendar. It is not a to-do app: you log your day once or twice in under a minute, and the app turns those entries into a calendar heatmap so patterns and slippage are easy to see.
+A private, self-hosted daily check-in and colour-coded habit calendar for one person or a whole family. It is not a to-do app: you log your day once or twice in under a minute, and the app turns those entries into a calendar heatmap so patterns and slippage are easy to see.
 
 Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML/CSS/vanilla JS with no build step, no frameworks, no CDN and no ORM. It is meant to sit behind [Tailscale](https://tailscale.com/) on a tiny personal server and be added to your phone's home screen as a PWA.
 
@@ -17,6 +17,7 @@ Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML
 - **PWA / offline** — web manifest, icons and a service worker (stale-while-revalidate for the app shell, network-first for `/api`).
 - **Dark and light themes** — dark by default, light via `prefers-color-scheme`.
 - **Data-driven** — item definitions, thresholds and weekend behaviour live in a JSON config; scores are computed on read, so editing thresholds applies retroactively.
+- **Multiple family members (optional)** — a `users.json` file gives each person their own items list and private log, protected by a 4-digit PIN and a long-lived browser session. Without `users.json` the app stays in simple single-user mode.
 
 ## Screenshots
 
@@ -48,19 +49,92 @@ cp config/items.example.json config/items.json
 
 `config/items.json` is gitignored. The seed script also reads whichever config is active (see `LIFEOS_ITEMS` below).
 
+To try multi-user mode, copy the generic users example and add one items file per person (all gitignored):
+
+```bash
+cp config/users.example.json config/users.json
+# edit config/users.json: ids/names and "items" paths relative to config/
+cp config/items.example.json config/items-alex.json
+```
+
 Run the tests (they use the example config, never a personal one):
 
 ```bash
 uv run pytest -q
 ```
 
+## Multi-user mode
+
+Multi-user mode is enabled when a users file exists:
+
+1. `LIFEOS_USERS` environment variable (path to a JSON file), if set
+2. `config/users.json`, if it exists (private, gitignored)
+
+With no users file, Life OS runs in **single-user mode** exactly as before (no picker, no PIN, `LIFEOS_ITEMS` config resolution, all rows belong to the implicit user id `default`). `LIFEOS_TZ` is always global.
+
+### `users.json`
+
+```json
+{
+  "users": [
+    { "id": "alex", "name": "Alex", "items": "items-alex.json" },
+    { "id": "sam", "name": "Sam", "items": "items-sam.json" }
+  ]
+}
+```
+
+- `id` must match lowercase `[a-z0-9_-]+` and be unique.
+- `name` is the display name shown on the picker and header (non-empty).
+- `items` is resolved relative to the directory of `users.json` and uses the same format as the items config below (including `weekend_days`).
+- A missing or invalid items file (or malformed `users.json`) fails clearly at startup / config load rather than falling back silently.
+
+### PINs, lockout and sessions
+
+- PINs are exactly 4 digits (`0000`–`9999`). The first successful `POST /api/session` for a user with no PIN sets it; later calls verify it.
+- PINs are stored only in the SQLite DB: PBKDF2-HMAC-SHA256, 200,000 iterations, random 16-byte salt per PIN, compared in constant time. No PIN or token is ever logged or returned by `/api/users`.
+- **Lockout:** 5 consecutive wrong PINs for a user lock that user for 15 minutes. While locked, `POST /api/session` returns HTTP `423` with `{"detail": "...", "retry_after_seconds": <seconds>}` (not even the correct PIN is accepted until the lock expires). A successful sign-in resets the failure counter; other users are unaffected.
+- **Sessions:** the token is 32 random bytes (`secrets.token_urlsafe(32)`); only its SHA-256 hash is stored in `sessions`. Sessions do not expire, but can be deleted with `DELETE /api/session` (switch user) or `reset_pin.py`.
+- **Forgotten PIN:** on the server, run
+
+  ```bash
+  uv run python scripts/reset_pin.py --user alex
+  ```
+
+  This deletes that user's PIN, lockout/failure counter and all of their sessions so they can set a new PIN on next sign-in. It prints only a confirmation.
+
+### Protected API in multi mode
+
+In multi-user mode `GET /api/config`, `GET`/`PUT /api/day/{date}` and `GET /api/range` require `Authorization: Bearer <token>` (401 without a valid token) and are scoped to that user: config comes from that user's items file and days come only from that user's rows. `/api/health`, `/api/users` and `POST /api/session` stay public.
+
+### Storage migration
+
+The `days` table uses a composite primary key `(user_id, date)`. Existing v1 single-user databases (date primary key, with or without the `closed` column) are migrated automatically on startup in a single transaction, preserving every row, value, timestamp and closed flag; the migration is idempotent. Migrated rows get:
+
+1. `LIFEOS_MIGRATE_USER` if set, else
+2. the first user's id in `users.json`, else
+3. `default` (single-user mode).
+
+### Demo data for several users
+
+```bash
+# With users.json active: seeds every configured user from their own items file
+uv run python scripts/seed_demo.py --db data/demo.db --days 75
+
+# Seed only one user (leaves other users' rows untouched)
+uv run python scripts/seed_demo.py --db data/demo.db --days 75 --user alex
+```
+
+In single-user mode `--user` tags the seeded rows with that user id instead of `default` (handy for testing).
+
 ## Configuration reference
 
-The active config is resolved in this order:
+In single-user mode the active items config is resolved in this order:
 
 1. `LIFEOS_ITEMS` environment variable (path to a JSON file), if set
 2. `config/items.json`, if it exists (personal config, not committed)
 3. `config/items.example.json`
+
+In multi-user mode each person's items file is specified in `users.json` and resolved relative to that file instead (see [Multi-user mode](#multi-user-mode)).
 
 The file is a JSON object with two top-level keys:
 
@@ -129,17 +203,23 @@ The weekend rule is evaluated against the **logged date**: if `bedtime` is logge
 | Variable | Default | Purpose |
 |---|---|---|
 | `LIFEOS_DB` | `data/lifeos.db` | Path to the SQLite database. Parent directories are created automatically. |
-| `LIFEOS_ITEMS` | — | Path to an items config JSON file. Overrides `config/items.json` and the example fallback. |
+| `LIFEOS_ITEMS` | — | Path to an items config JSON file (single-user mode). Overrides `config/items.json` and the example fallback. |
 | `LIFEOS_TZ` | `Asia/Karachi` | IANA timezone used to decide the server's "today" (via `zoneinfo`). |
+| `LIFEOS_USERS` | — | Path to a `users.json` users file. When set (or when `config/users.json` exists), multi-user mode is enabled. |
+| `LIFEOS_MIGRATE_USER` | — | User id to assign to existing rows when migrating a v1 database to v2. Overrides the first user in `users.json` / `default`.
 
 ## API summary
 
-All responses are JSON. Dates are `YYYY-MM-DD`; invalid dates and unknown item ids return `400`.
+All responses are JSON. Dates are `YYYY-MM-DD`; invalid dates and unknown item ids return `400`. In multi-user mode the day/config/range endpoints require `Authorization: Bearer <token>`.
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/health` | `{"ok": true}`. |
-| `GET /api/config` | `{"items": [...], "weekend_days": [...]}` — all item definitions and weekend codes. |
+| `GET /api/health` | `{"ok": true}` — always public. |
+| `GET /api/users` | Public: `{"mode": "single" | "multi", "users": [{"id", "name", "has_pin"}]}`. Single mode has `users: []`. Never exposes PIN/salt/hash. |
+| `POST /api/session` | Multi mode, public. Body `{"user_id", "pin"}` (4-digit string). First call for a user with no PIN sets it; otherwise verifies it. Returns `{"token", "user": {"id", "name"}}`. `400` bad format, `401` wrong PIN, `404` unknown user, `423` locked with `retry_after_seconds`. |
+| `GET /api/session` | Bearer: current `{"user": {"id", "name"}}`. |
+| `DELETE /api/session` | Bearer: removes the current session token (switch user) → `{"ok": true}`. |
+| `GET /api/config` | `{"items": [...], "weekend_days": [...]}` — all item definitions and weekend codes (the signed-in user's items file in multi mode). |
 | `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`. |
 | `PUT /api/day/{date}` | Body `{"values": {...}}` and/or `{"closed": true | false}`. `values` merges per item (keys overwrite; `null` deletes a key). Closing a day with no row creates it; closing does not require values. Returns the same shape as GET. |
 | `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. |
@@ -177,20 +257,26 @@ tailscale serve --bg 8300
 
 Notes:
 
-- **There is no built-in authentication.** Bind uvicorn to `127.0.0.1` and use `tailscale serve` (or an equivalent private overlay) for remote access. Do **not** expose the port publicly or port-forward it from your router.
+- **Must not be exposed publicly.** Bind uvicorn to `127.0.0.1` and use `tailscale serve` (or an equivalent private overlay) for remote access. Do **not** expose the port publicly or port-forward it from your router. Single-user mode has no built-in authentication; multi-user mode's 4-digit PIN + bearer session is a convenience lock for a shared family tablet/browser, not a substitute for keeping the service on your private tailnet.
 - `tailscale serve` provides HTTPS on your tailnet; add the site to your phone's home screen for the full-screen PWA experience.
+- Multi-user secrets live outside git: `config/users.json`, per-person `items-*.json` files, the SQLite database (PINs/sessions are stored in the DB), and `LIFEOS_USERS`. Use `LIFEOS_USERS=/etc/lifeos/users.json` (or similar) in your systemd unit if you keep them outside the repo.
+- **PIN reset:** `uv run python scripts/reset_pin.py --user alex` (set `LIFEOS_DB` if the DB is not at the default path). It removes the PIN, lockout counter and all sessions for that user only.
 - Back up the SQLite database file (with WAL mode, use `sqlite3 lifeos.db ".backup 'backup.db'"` or stop the service briefly). `data/` is gitignored.
 - The service worker caches the app shell with stale-while-revalidate and `/api` responses network-first; all static responses also send `Cache-Control: no-cache` for easy iteration.
 
 ## Project layout
 
 ```
-app/                    FastAPI app, storage, scoring, config loading
+app/                    FastAPI app, storage, scoring, config/users loading, PIN auth
 config/items.example.json  generic example routine (public)
+config/users.example.json  generic Alex/Sam users example (public)
 config/items.json       personal config (gitignored)
-scripts/seed_demo.py    generic demo data seeder
+config/users.json       personal users config (gitignored)
+config/items-*.json     personal per-person items files (gitignored)
+scripts/seed_demo.py    generic demo data seeder (single or multi user, --user)
+scripts/reset_pin.py    delete a user's PIN, lockout counter and sessions
 web/                    static PWA frontend (no build step)
-tests/                  pytest suite (uses the example config)
+tests/                  pytest suite (uses the example config; includes multi-user tests)
 docs/screenshots/       README screenshots
 pyproject.toml          uv project + dependencies
 ```

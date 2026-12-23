@@ -5,7 +5,7 @@
 // Bump CACHE_VERSION whenever any shell file changes (and make sure every SHELL
 // entry actually exists in web/).
 
-const CACHE_VERSION = 'lifeos-shell-v4';
+const CACHE_VERSION = 'lifeos-shell-v5';
 const API_CACHE = 'lifeos-api-v1';
 
 const SHELL = [
@@ -14,6 +14,7 @@ const SHELL = [
   './styles.css',
   './app.js',
   './js/api.js',
+  './js/auth.js',
   './js/calendar.js',
   './js/dates.js',
   './js/icons.js',
@@ -52,6 +53,12 @@ self.addEventListener('activate', (event) => {
 });
 
 async function networkFirst(request) {
+  // Multi-user safety: never read, serve, or write cached API data for
+  // authenticated requests. The app's own per-user localStorage cache
+  // (namespaced by user id) covers offline opening.
+  if (request.headers.get('Authorization')) {
+    return fetch(request);
+  }
   const cache = await caches.open(API_CACHE);
   try {
     const response = await fetch(request);

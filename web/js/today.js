@@ -12,6 +12,7 @@ import {
   saveDayCache,
   isOffline,
   announceSynced,
+  userKey,
 } from './api.js';
 import { esc, valuesEqual } from './util.js';
 import { todayISO, addDaysISO, weekdayName, formatDayTitle, nowHM } from './dates.js';
@@ -24,11 +25,11 @@ import {
   pctText,
 } from './status.js';
 
-const COLLAPSE_KEY = 'lifeos.collapsed.v1';
-
 function readCollapsed() {
   try {
-    const parsed = JSON.parse(localStorage.getItem(COLLAPSE_KEY) || '{}');
+    const key = userKey('collapsed.v1');
+    if (!key) return {};
+    const parsed = JSON.parse(localStorage.getItem(key) || '{}');
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch {
     return {};
@@ -37,7 +38,8 @@ function readCollapsed() {
 
 function writeCollapsed(value) {
   try {
-    localStorage.setItem(COLLAPSE_KEY, JSON.stringify(value));
+    const key = userKey('collapsed.v1');
+    if (key) localStorage.setItem(key, JSON.stringify(value));
   } catch { /* ignore quota errors */ }
 }
 
@@ -217,6 +219,7 @@ function buildItem(item, value, env = {}) {
 export function renderToday(root, { date, ctx }) {
   const today = todayISO();
   const isLatest = date >= today;
+  const personName = ctx.multi && ctx.user && ctx.user.name ? ctx.user.name : null;
   const itemsById = new Map(ctx.items.map((it) => [it.id, it]));
   // All active items (expected + weekend "off"); off items are grouped into a
   // collapsed "Not expected today" row per section.
@@ -319,7 +322,8 @@ export function renderToday(root, { date, ctx }) {
     </section>`;
   };
 
-  const eyebrowRow = `<span class="eyebrow">${esc(weekdayName(date))}</span><span class="day-tag-slot" data-role="day-tag"></span>${isLatest ? '' : '<button type="button" class="go-today" data-action="go-today">Back to today</button>'}`;
+  const eyebrowText = personName ? `${personName} · ${weekdayName(date)}` : weekdayName(date);
+  const eyebrowRow = `<span class="eyebrow${personName ? ' has-person' : ''}">${esc(eyebrowText)}</span><span class="day-tag-slot" data-role="day-tag"></span>${isLatest ? '' : '<button type="button" class="go-today" data-action="go-today">Back to today</button>'}`;
 
   root.innerHTML = `<section class="screen today-screen">
     <header class="card day-header">
