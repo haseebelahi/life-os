@@ -513,6 +513,75 @@ def test_delete_session_only_removes_current_token(multi_env):
     assert auth.token_hash_for(s1) in hashes
 
 
+def test_day_type_is_isolated_per_user(multi_env):
+    c = multi_env["client"]
+    alex = _auth(_token_for(c, "alex", "1234"))
+    sam = _auth(_token_for(c, "sam", "5678"))
+    date_ = "2026-12-18"
+
+    # Alex sets an explicit type; Sam still sees the default for the same date.
+    res = c.put(
+        f"/api/day/{date_}",
+        headers=alex,
+        json={"day_type": "off", "values": {"alpha": True}},
+    )
+    assert res.status_code == 200
+    assert res.json()["day_type"] == "off"
+    assert res.json()["day_type_set"] is True
+
+    sam_day = c.get(f"/api/day/{date_}", headers=sam).json()
+    assert sam_day["day_type"] == "work"
+    assert sam_day["day_type_set"] is False
+    assert sam_day["values"] == {}
+
+    # Sam sets a different explicit type on their own row.
+    res = c.put(
+        f"/api/day/{date_}",
+        headers=sam,
+        json={"day_type": "first_half_off", "values": {"beta": True}},
+    )
+    assert res.status_code == 200
+    alex_day = c.get(f"/api/day/{date_}", headers=alex).json()
+    assert alex_day["day_type"] == "off"
+    assert alex_day["day_type_set"] is True
+    assert alex_day["values"] == {"alpha": True}
+    assert c.get(f"/api/day/{date_}", headers=sam).json()["day_type"] == "first_half_off"
+
+    # Day_type-only row for Alex does not appear as set for Sam.
+    only_type_date = "2026-12-17"
+    res = c.put(
+        f"/api/day/{only_type_date}", headers=alex, json={"day_type": "second_half_off"}
+    )
+    assert res.status_code == 200
+    alex_range = c.get(
+        f"/api/range?from={only_type_date}&to={only_type_date}", headers=alex
+    ).json()["days"][0]
+    sam_range = c.get(
+        f"/api/range?from={only_type_date}&to={only_type_date}", headers=sam
+    ).json()["days"][0]
+    assert alex_range["logged"] is False
+    assert alex_range["day_type"] == "second_half_off"
+    assert alex_range["day_type_set"] is True
+    assert sam_range["logged"] is False
+    assert sam_range["day_type"] == "work"
+    assert sam_range["day_type_set"] is False
+
+    conn = sqlite3.connect(multi_env["db_path"])
+    try:
+        rows = conn.execute(
+            "SELECT user_id, date, day_type FROM days WHERE date IN (?, ?) "
+            "ORDER BY user_id, date",
+            (only_type_date, date_),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == [
+        ("alex", only_type_date, "second_half_off"),
+        ("alex", date_, "off"),
+        ("sam", date_, "first_half_off"),
+    ]
+
+
 def test_nothing_logs_pin_or_token(multi_env, caplog):
     c = multi_env["client"]
     caplog.set_level(logging.DEBUG)
@@ -640,7 +709,7 @@ def _dump_days(path: Path):
     conn = sqlite3.connect(path)
     try:
         return conn.execute(
-            "SELECT user_id, date, values_json, updated_at, closed FROM days "
+            "SELECT user_id, date, values_json, updated_at, closed, day_type FROM days "
             "ORDER BY user_id, date"
         ).fetchall()
     finally:
@@ -672,6 +741,7 @@ def test_migration_without_users_or_env_defaults_to_default_user(tmp_path, monke
             assert new[4] == old[3]
         else:
             assert new[4] == 0
+        assert new[5] is None
 
     conn = sqlite3.connect(db_path)
     try:
@@ -689,7 +759,14 @@ def test_migration_without_users_or_env_defaults_to_default_user(tmp_path, monke
         }
     finally:
         conn.close()
-    assert columns == ["user_id", "date", "values_json", "updated_at", "closed"]
+    assert columns == [
+        "user_id",
+        "date",
+        "values_json",
+        "updated_at",
+        "closed",
+        "day_type",
+    ]
     assert pk == ["user_id", "date"]
     assert {"days", "pins", "pin_failures", "sessions"} <= tables
 

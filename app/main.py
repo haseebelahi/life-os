@@ -137,7 +137,9 @@ def day_response(
     updated_at: str | None,
     closed: bool,
     weekend_days: list[str],
+    stored_day_type: str | None = None,
 ) -> dict[str, Any]:
+    effective_type = scoring.effective_day_type(day, weekend_days, stored_day_type)
     scores, overall = scoring.score_day(
         items,
         values,
@@ -145,6 +147,7 @@ def day_response(
         closed=closed,
         is_today=(day == current_today()),
         weekend_days=weekend_days,
+        day_type=stored_day_type,
     )
     return {
         "date": day,
@@ -153,6 +156,8 @@ def day_response(
         "overall": overall,
         "updated_at": updated_at,
         "closed": closed,
+        "day_type": effective_type,
+        "day_type_set": stored_day_type is not None,
     }
 
 
@@ -241,8 +246,16 @@ def get_config(ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
 def get_day(day: str, ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
     parse_date(day)
     cfg = _effective_config(ctx)
-    values, updated_at, closed = db.get_day(day, user_id=ctx["user_id"])
-    return day_response(day, cfg["items"], values, updated_at, closed, cfg["weekend_days"])
+    values, updated_at, closed, stored_day_type = db.get_day(day, user_id=ctx["user_id"])
+    return day_response(
+        day,
+        cfg["items"],
+        values,
+        updated_at,
+        closed,
+        cfg["weekend_days"],
+        stored_day_type,
+    )
 
 
 @app.put("/api/day/{day}")
@@ -254,10 +267,14 @@ def put_day(
     parse_date(day)
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
-    if "values" not in payload and "closed" not in payload:
+    if (
+        "values" not in payload
+        and "closed" not in payload
+        and "day_type" not in payload
+    ):
         raise HTTPException(
             status_code=400,
-            detail='Body must include "values" and/or "closed"',
+            detail='Body must include "values", "closed" and/or "day_type"',
         )
 
     values = payload.get("values")
@@ -267,6 +284,21 @@ def put_day(
     closed = payload.get("closed")
     if closed is not None and not isinstance(closed, bool):
         raise HTTPException(status_code=400, detail='"closed" must be true or false')
+
+    has_day_type = "day_type" in payload
+    day_type_value = payload.get("day_type")
+    if has_day_type and day_type_value is not None:
+        if (
+            not isinstance(day_type_value, str)
+            or day_type_value not in config.DAY_TYPE_IDS
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Unknown day_type {day_type_value!r} "
+                    f"(expected one of: {', '.join(config.DAY_TYPE_IDS)})"
+                ),
+            )
 
     cfg = _effective_config(ctx)
     items = cfg["items"]
@@ -279,11 +311,22 @@ def put_day(
                 detail=f"Unknown item id(s): {', '.join(unknown_ids)}",
             )
 
-    merged_values, updated_at, merged_closed = db.save_day(
-        day, values, closed=closed, user_id=ctx["user_id"]
+    stored_day_type = day_type_value if has_day_type else db.UNSET
+    merged_values, updated_at, merged_closed, merged_day_type = db.save_day(
+        day,
+        values,
+        closed=closed,
+        day_type=stored_day_type,
+        user_id=ctx["user_id"],
     )
     return day_response(
-        day, items, merged_values, updated_at, merged_closed, cfg["weekend_days"]
+        day,
+        items,
+        merged_values,
+        updated_at,
+        merged_closed,
+        cfg["weekend_days"],
+        merged_day_type,
     )
 
 
@@ -316,10 +359,13 @@ def get_range(
         iso = current.isoformat()
         row = stored.get(iso)
         if row is not None:
-            values, _updated_at, closed = row
-            logged = True
+            values, _updated_at, closed, stored_day_type = row
+            # A row with only an explicit day type (no values, not closed) is
+            # not logged, but its type is kept and still returned below.
+            logged = closed or bool(values)
         else:
-            values, closed, logged = {}, False, False
+            values, closed, stored_day_type, logged = {}, False, None, False
+        effective_type = scoring.effective_day_type(iso, weekend_days, stored_day_type)
         scores, overall = scoring.score_day(
             items,
             values,
@@ -327,12 +373,15 @@ def get_range(
             closed=closed,
             is_today=(iso == today),
             weekend_days=weekend_days,
+            day_type=stored_day_type,
         )
         days.append(
             {
                 "date": iso,
                 "logged": logged,
                 "closed": closed,
+                "day_type": effective_type,
+                "day_type_set": stored_day_type is not None,
                 "overall": overall,
                 "scores": scores,
                 "values": values,

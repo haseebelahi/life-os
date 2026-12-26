@@ -22,7 +22,8 @@
           "yellow_max": "01:00",
           "wrap_before": "12:00"
         }
-      }
+      },
+      "day_types": { "first_half_off": "weekend" }
     },
     {
       "id": "wake",
@@ -42,7 +43,8 @@
           "green_max": "08:45",
           "yellow_max": "09:30"
         }
-      }
+      },
+      "day_types": { "first_half_off": "weekend" }
     },
     {
       "id": "work_start",
@@ -55,7 +57,17 @@
         "green_max": "09:15",
         "yellow_max": "09:45"
       },
-      "weekend": "off"
+      "weekend": "off",
+      "day_types": {
+        "first_half_off": {
+          "target": "14:00",
+          "rule": {
+            "kind": "time_max",
+            "green_max": "14:15",
+            "yellow_max": "15:00"
+          }
+        }
+      }
     },
     {
       "id": "vitamins",
@@ -95,7 +107,8 @@
         "green": [["17:00", "18:00"]],
         "yellow": [["16:30", "16:59"], ["18:01", "18:45"]]
       },
-      "weekend": "off"
+      "weekend": "off",
+      "day_types": { "second_half_off": "off" }
     },
     {
       "id": "water",

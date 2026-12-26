@@ -133,7 +133,7 @@ function storageKeys() {
 export function saveConfigCache(config) {
   const key = userKey('config.v1');
   if (key && config && Array.isArray(config.items)) {
-    writeJSON(key, { items: config.items, weekend_days: config.weekend_days });
+    writeJSON(key, { items: config.items, weekend_days: config.weekend_days, day_types: config.day_types });
   }
 }
 
@@ -270,16 +270,17 @@ export function queueSize() {
   if (!storageUser) return 0;
   return readQueue()
     .filter((e) => belongsToCurrentUser(e))
-    .reduce((n, e) => n + Object.keys(e.values).length + (typeof e.closed === 'boolean' ? 1 : 0), 0);
+    .reduce((n, e) => n + Object.keys(e.values).length + (typeof e.closed === 'boolean' ? 1 : 0) + (Object.prototype.hasOwnProperty.call(e, 'day_type') ? 1 : 0), 0);
 }
 
-// Merge pending { itemId: value|null } (and an optional closed flag) into the
-// queue entry for a date. Later values win. Entries carry the user id.
-export function enqueue(date, values, closed) {
+// Merge pending { itemId: value|null } (and optional closed / day_type flags)
+// into the queue entry for a date. Later edits win. Entries carry the user id.
+export function enqueue(date, values, closed, dayType) {
   if (!storageUser) return;
   const keys = values ? Object.keys(values) : [];
   const hasClosed = typeof closed === 'boolean';
-  if (!keys.length && !hasClosed) return;
+  const hasDayType = dayType !== undefined;
+  if (!keys.length && !hasClosed && !hasDayType) return;
   const q = readQueue();
   let entry = q.find((e) => e.date === date && e.user === storageUser);
   if (!entry) {
@@ -288,6 +289,7 @@ export function enqueue(date, values, closed) {
   }
   for (const k of keys) entry.values[k] = values[k];
   if (hasClosed) entry.closed = closed;
+  if (hasDayType) entry.day_type = dayType; // string id or null (use default)
   entry.ts = Date.now();
   writeQueue(q);
   emit('queued', { date, count: queueSize() });
@@ -295,7 +297,7 @@ export function enqueue(date, values, closed) {
 
 // Keys/flags that were just PUT successfully are superseded on the server:
 // drop them from the queue (newer edits added meanwhile stay for the next round).
-export function resolveQueued(date, sentValues, sentClosed) {
+export function resolveQueued(date, sentValues, sentClosed, sentDayType) {
   if (!storageUser) return;
   const q = readQueue();
   const entry = q.find((e) => belongsToCurrentUser(e) && e.date === date);
@@ -304,17 +306,21 @@ export function resolveQueued(date, sentValues, sentClosed) {
   if (typeof entry.closed === 'boolean' && typeof sentClosed === 'boolean' && entry.closed === sentClosed) {
     delete entry.closed;
   }
-  const keep = Object.keys(entry.values).length > 0 || typeof entry.closed === 'boolean';
+  if (Object.prototype.hasOwnProperty.call(entry, 'day_type') && sentDayType !== undefined && entry.day_type === sentDayType) {
+    delete entry.day_type;
+  }
+  const keep = Object.keys(entry.values).length > 0 || typeof entry.closed === 'boolean' || Object.prototype.hasOwnProperty.call(entry, 'day_type');
   const next = q.filter((e) => e !== entry || keep);
   writeQueue(next);
   if (!keep) emit('changed', { count: queueSize() });
 }
 
-// Build the PUT body from an entry snapshot. `values` is optional on the wire.
-function queuePayload(snapshot, sentClosed) {
+// Build the PUT body from an entry snapshot. Each part is optional on the wire.
+function queuePayload(snapshot, sentClosed, sentDayType) {
   const payload = {};
   if (Object.keys(snapshot).length) payload.values = snapshot;
   if (typeof sentClosed === 'boolean') payload.closed = sentClosed;
+  if (sentDayType !== undefined) payload.day_type = sentDayType;
   return payload;
 }
 
@@ -426,12 +432,13 @@ export async function flushQueue() {
       const snapshot = { ...entry.values };
       const keys = Object.keys(snapshot);
       const sentClosed = typeof entry.closed === 'boolean' ? entry.closed : undefined;
-      if (!keys.length && sentClosed === undefined) {
+      const sentDayType = Object.prototype.hasOwnProperty.call(entry, 'day_type') ? entry.day_type : undefined;
+      if (!keys.length && sentClosed === undefined && sentDayType === undefined) {
         // Defensive: drop an empty entry instead of retrying it forever.
-        resolveQueued(entry.date, {}, undefined);
+        resolveQueued(entry.date, {}, undefined, undefined);
         continue;
       }
-      const payload = queuePayload(snapshot, sentClosed);
+      const payload = queuePayload(snapshot, sentClosed, sentDayType);
       let res;
       try {
         res = await api.putDay(entry.date, payload);
@@ -441,13 +448,13 @@ export async function flushQueue() {
           // Permanently rejected (e.g. an item was removed from the config):
           // drop it instead of blocking the rest of the queue forever.
           console.warn('[lifeos] dropping rejected queued save', entry.date, err.detail || err.message);
-          resolveQueued(entry.date, snapshot, sentClosed);
+          resolveQueued(entry.date, snapshot, sentClosed, sentDayType);
           emit('changed', { count: queueSize() });
           continue;
         }
         break;
       }
-      resolveQueued(entry.date, snapshot, sentClosed);
+      resolveQueued(entry.date, snapshot, sentClosed, sentDayType);
       emit('synced', { date: entry.date, response: res, fromQueue: true });
       if (!readQueue().some((e) => belongsToCurrentUser(e))) break;
     }

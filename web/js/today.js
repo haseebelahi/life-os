@@ -72,26 +72,38 @@ const GLYPH_UNSET = '<svg class="ic switch-glyph glyph-unset" viewBox="0 0 24 24
 const GLYPH_DONE = '<svg class="ic switch-glyph glyph-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
 const GLYPH_MISSED = '<svg class="ic switch-glyph glyph-missed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>';
 
-function weekendTarget(override) {
+function overrideTarget(override) {
   if (!override) return null;
   if (typeof override.target === 'string') return override.target;
   const greenMax = override.rule && override.rule.green_max;
   return typeof greenMax === 'string' ? greenMax : null;
 }
 
+function typeOverrideFor(item, env) {
+  if (!env || !env.ctx) return { off: false, override: null, source: null };
+  const typeId = env.typeId || env.ctx.defaultDayType(env.date);
+  return env.ctx.resolveOverride(item, typeId);
+}
+
 function timeHint(item, env) {
   const bits = [];
-  const override = env && env.ctx && env.date ? env.ctx.weekendOverride(item, env.date) : null;
+  const resolved = typeOverrideFor(item, env);
+  const override = resolved.override;
   const note = (override && typeof override.note === 'string' && override.note) || item.note;
   if (note) bits.push(String(note));
-  const wTarget = weekendTarget(override);
-  if (wTarget) bits.push(`weekend target ${wTarget}`);
-  else if (item.target && typeof item.target === 'string') bits.push(`target ${item.target}`);
+  const wTarget = overrideTarget(override);
+  if (wTarget) {
+    // When the weekend override is in use (default day off, or via the
+    // "weekend" token), say "day-off target"; direct day-type targets say "target".
+    bits.push(`${resolved.source === 'weekend' ? 'day-off target' : 'target'} ${wTarget}`);
+  } else if (item.target && typeof item.target === 'string') {
+    bits.push(`target ${item.target}`);
+  }
   return bits.join(' · ');
 }
 
 function scaleHint(item, env) {
-  const override = env && env.ctx && env.date ? env.ctx.weekendOverride(item, env.date) : null;
+  const override = typeOverrideFor(item, env).override;
   const src = override || item;
   if (src.low_label && src.high_label) return `${src.low_label} → ${src.high_label}`;
   return '';
@@ -221,18 +233,14 @@ export function renderToday(root, { date, ctx }) {
   const isLatest = date >= today;
   const personName = ctx.multi && ctx.user && ctx.user.name ? ctx.user.name : null;
   const itemsById = new Map(ctx.items.map((it) => [it.id, it]));
-  // All active items (expected + weekend "off"); off items are grouped into a
-  // collapsed "Not expected today" row per section.
-  const activeItems = ctx.items.filter((it) => isItemActive(it, date));
-  const expectedItems = activeItems.filter((it) => !ctx.isOff(it, date));
-  const env = { date, ctx };
-  const groups = groupBySection(activeItems)
-    .map((group) => {
-      const offItems = group.items.filter((it) => ctx.isOff(it, date));
-      const expected = group.items.filter((it) => !ctx.isOff(it, date));
-      return { ...group, items: expected, offItems };
-    })
-    .filter((group) => group.items.length > 0 || group.offItems.length > 0);
+  const defaultDayType = typeof ctx.defaultDayType === 'function' ? ctx.defaultDayType(date) : (ctx.isWeekend(date) ? 'off' : 'work');
+
+  // Active items (expected + effective-type "off") are recomputed whenever the
+  // day type changes; the layout below is (re)built by rebuildDayTypeUi().
+  let activeItems = [];
+  let expectedItems = [];
+  let groups = [];
+  let env = { date, ctx, typeId: defaultDayType };
 
   const cached = loadDayCache(date);
   const baseDay = cached || {
@@ -242,17 +250,20 @@ export function renderToday(root, { date, ctx }) {
     overall: { status: 'none', score: null },
     updated_at: null,
     closed: false,
+    day_type: defaultDayType,
+    day_type_set: false,
   };
 
+  const baseType = typeof baseDay.day_type === 'string' ? baseDay.day_type : defaultDayType;
   const s = {
     alive: true,
     seq: 0,
     date,
     ctx,
     itemsById,
-    groups,
-    activeItems,
-    expectedItems,
+    dayTypeDefault: defaultDayType,
+    dayType: baseType,
+    dayTypeSet: Boolean(baseDay.day_type_set),
     values: { ...(baseDay.values || {}) },
     scores: baseDay.scores || {},
     overall: baseDay.overall || { status: 'none', score: null },
@@ -260,6 +271,7 @@ export function renderToday(root, { date, ctx }) {
     closed: Boolean(baseDay.closed),
     pending: {},
     pendingClosed: undefined,
+    pendingDayType: undefined,
     inFlight: false,
     timer: 0,
     status: 'idle',
@@ -274,6 +286,11 @@ export function renderToday(root, { date, ctx }) {
       else s.values[k] = v;
     }
     if (typeof queuedAtStart.closed === 'boolean') s.closed = queuedAtStart.closed;
+    if (Object.prototype.hasOwnProperty.call(queuedAtStart, 'day_type')) {
+      const qdt = queuedAtStart.day_type;
+      s.dayType = typeof qdt === 'string' ? qdt : defaultDayType;
+      s.dayTypeSet = typeof qdt === 'string';
+    }
   }
 
   const initialOverallStatus = normalizeStatus(s.overall && s.overall.status);
@@ -282,7 +299,7 @@ export function renderToday(root, { date, ctx }) {
   const dotFor = (item) => {
     if (item.scored) {
       const st = normalizeStatus(s.scores && s.scores[item.id] && s.scores[item.id].status);
-      return st === 'inactive' ? 'none' : st;
+      return st === 'inactive' || st === 'off' ? 'none' : st;
     }
     return isValuePresent(item, s.values[item.id]) ? 'logged' : 'none';
   };
@@ -339,23 +356,31 @@ export function renderToday(root, { date, ctx }) {
         <span class="overall-chip" data-role="overall" data-status="${initialOverallStatus}">${overallInner(initialOverallStatus, initialScore)}</span>
         <span class="save-status" data-role="save" data-state="idle" aria-live="polite"><span class="save-dot" aria-hidden="true"></span><span data-role="save-text"></span></span>
       </div>
+      <div class="day-type-row">
+        <span class="day-type-label">Day type</span>
+        <button type="button" class="day-type-btn" data-action="open-type-sheet" aria-haspopup="dialog" aria-label="Day type: ${esc(ctx.dayTypeLabel(s.dayType))}">
+          <span class="day-type-mark" data-role="day-type-mark" aria-hidden="true" hidden></span>
+          <span class="day-type-value" data-role="day-type-text">${esc(ctx.dayTypeLabel(s.dayType))}</span>
+          <span class="day-type-caret" aria-hidden="true">${ICON.chevronDown}</span>
+        </button>
+      </div>
     </header>
-    <div class="sections">
-      ${groups.length ? groups.map(sectionHtml).join('') : '<div class="card card-pad"><p class="empty-note">No items are active on this day.</p></div>'}
-    </div>
+    <div class="sections" data-role="sections"></div>
     <section class="card close-card" data-role="close-card" data-closed="false" aria-label="Close day"></section>
   </section>`;
 
   const screenEl = root.firstElementChild;
-  const itemEls = new Map();
-  screenEl.querySelectorAll('.item').forEach((el) => itemEls.set(el.dataset.item, el));
-  const sectionEls = new Map();
-  screenEl.querySelectorAll('.section').forEach((el) => sectionEls.set(el.dataset.section, el));
+  let itemEls = new Map();
+  let sectionEls = new Map();
+  const sectionsEl = screenEl.querySelector('[data-role="sections"]');
   const saveEl = screenEl.querySelector('[data-role="save"]');
   const saveTextEl = screenEl.querySelector('[data-role="save-text"]');
   const overallEl = screenEl.querySelector('[data-role="overall"]');
   const closeCardEl = screenEl.querySelector('[data-role="close-card"]');
   const dayTagEl = screenEl.querySelector('[data-role="day-tag"]');
+  const typeBtnEl = screenEl.querySelector('.day-type-btn');
+  const typeTextEl = screenEl.querySelector('[data-role="day-type-text"]');
+  const typeMarkEl = screenEl.querySelector('[data-role="day-type-mark"]');
   // The sheet is mounted on <body> so position: fixed is always viewport-relative
   // (the screen enter animation uses transform, which would trap fixed children).
   const sheetEl = document.createElement('div');
@@ -364,7 +389,56 @@ export function renderToday(root, { date, ctx }) {
   sheetEl.hidden = true;
   document.body.appendChild(sheetEl);
   let sheetOpen = false;
+  let sheetMode = null; // 'close' | 'type'
   let lastSheetTrigger = null;
+
+  // ---------- layout (recomputed when the effective day type changes) ----------
+
+  function computeLayout() {
+    activeItems = ctx.items.filter((it) => isItemActive(it, date));
+    env = { date, ctx, typeId: s.dayType };
+    const offHere = (it) => ctx.isOffForType(it, s.dayType);
+    expectedItems = activeItems.filter((it) => !offHere(it));
+    groups = groupBySection(activeItems)
+      .map((group) => {
+        const offItems = group.items.filter(offHere);
+        const expected = group.items.filter((it) => !offHere(it));
+        return { ...group, items: expected, offItems };
+      })
+      .filter((group) => group.items.length > 0 || group.offItems.length > 0);
+  }
+
+  function renderSections() {
+    if (!sectionsEl) return;
+    sectionsEl.innerHTML = groups.length
+      ? groups.map(sectionHtml).join('')
+      : '<div class="card card-pad"><p class="empty-note">No items are active on this day.</p></div>';
+    itemEls = new Map();
+    sectionsEl.querySelectorAll('.item').forEach((el) => itemEls.set(el.dataset.item, el));
+    sectionEls = new Map();
+    sectionsEl.querySelectorAll('.section').forEach((el) => sectionEls.set(el.dataset.section, el));
+    refreshAllDone();
+  }
+
+  function refreshDayTypeUi() {
+    if (!typeTextEl) return;
+    const label = ctx.dayTypeLabel(s.dayType);
+    if (typeTextEl.textContent !== label) typeTextEl.textContent = label;
+    if (typeBtnEl) {
+      typeBtnEl.classList.toggle('has-explicit', s.dayTypeSet);
+      typeBtnEl.setAttribute('aria-label', `Day type: ${label}${s.dayTypeSet ? ' (custom)' : ''}. Change day type`);
+    }
+    if (typeMarkEl) typeMarkEl.hidden = !s.dayTypeSet;
+  }
+
+  // Rebuild everything derived from the effective day type: off rows, hints,
+  // section dots, "All done" buttons, the close card and the header control.
+  function rebuildDayTypeUi() {
+    computeLayout();
+    renderSections();
+    refreshDayTypeUi();
+    refreshCloseCard();
+  }
 
   // ---------- rendering helpers ----------
 
@@ -372,7 +446,7 @@ export function renderToday(root, { date, ctx }) {
     if (kind === 'saving') return 'Saving…';
     if (kind === 'saved') return 'Saved';
     if (kind === 'offline') {
-      const unsynced = queueSize() > 0 || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.inFlight;
+      const unsynced = queueSize() > 0 || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.pendingDayType !== undefined || s.inFlight;
       return unsynced ? 'Offline – will sync' : 'Offline';
     }
     return '';
@@ -411,7 +485,7 @@ export function renderToday(root, { date, ctx }) {
     if (!closeCardEl) return;
     closeCardEl.dataset.closed = String(s.closed);
     closeCardEl.innerHTML = closeCardInner();
-    if (sheetOpen) closeSheet({ restoreFocus: false });
+    if (sheetOpen && sheetMode === 'close') closeSheet({ restoreFocus: false });
   }
 
   function refreshScores() {
@@ -428,6 +502,7 @@ export function renderToday(root, { date, ctx }) {
     refreshAllDots();
     refreshAllDone();
     refreshCloseCard();
+    refreshDayTypeUi();
   }
 
   function refreshAllDots() {
@@ -543,14 +618,22 @@ export function renderToday(root, { date, ctx }) {
     refreshAllDone();
   }
 
-  // Apply scores / overall / closed from a day response. An optimistic local
-  // closed toggle (pendingClosed) always wins until its own PUT settles.
+  // Apply scores / overall / closed / day type from a day response. Optimistic
+  // local changes always win until their own PUT settles; missing day_type
+  // fields (older servers) fall back to the weekday default.
   function applyDayMeta(res) {
     s.scores = (res && res.scores) || {};
     s.overall = (res && res.overall) || { status: 'none', score: null };
     if (res && res.updated_at) s.updatedAt = res.updated_at;
     if (s.pendingClosed !== undefined) s.closed = s.pendingClosed;
     else s.closed = Boolean(res && res.closed);
+    if (s.pendingDayType !== undefined) {
+      s.dayType = s.pendingDayType === null ? s.dayTypeDefault : s.pendingDayType;
+      s.dayTypeSet = s.pendingDayType !== null;
+    } else {
+      s.dayType = res && typeof res.day_type === 'string' ? res.day_type : s.dayTypeDefault;
+      s.dayTypeSet = Boolean(res && res.day_type_set);
+    }
   }
 
   // ---------- confirm sheet ----------
@@ -558,14 +641,14 @@ export function renderToday(root, { date, ctx }) {
   function buildSheetHtml() {
     // Close-day sheet only concerns scored items expected on this date;
     // weekend "off" items are never listed as missed.
-    const untouched = s.expectedItems.filter((it) => it.scored && !isValuePresent(it, s.values[it.id]));
+    const untouched = expectedItems.filter((it) => it.scored && !isValuePresent(it, s.values[it.id]));
     const title = `Close ${formatDayTitle(s.date)}?`;
     const body = untouched.length
       ? `<p class="sheet-text">These scored items are still untouched. Closing the day will mark them missed:</p>
         <ul class="sheet-list">${untouched.map((it) => `<li class="sheet-item">${dotHtml('none')}<span>${esc(it.label)}</span></li>`).join('')}</ul>`
       : '<p class="sheet-text">Every scored item has a value. Nothing will be marked missed.</p>';
     return `<div class="sheet-scrim" data-action="dismiss-sheet"></div>
-      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" data-sheet="close">
         <div class="sheet-grab" aria-hidden="true"></div>
         <h2 class="sheet-title" id="sheet-title">${esc(title)}</h2>
         ${body}
@@ -579,7 +662,9 @@ export function renderToday(root, { date, ctx }) {
 
   function openCloseSheet(trigger) {
     if (!sheetEl || s.closed) return;
+    if (sheetOpen) closeSheet({ restoreFocus: false });
     lastSheetTrigger = trigger || null;
+    sheetMode = 'close';
     sheetEl.innerHTML = buildSheetHtml();
     sheetEl.hidden = false;
     sheetOpen = true;
@@ -592,9 +677,54 @@ export function renderToday(root, { date, ctx }) {
     });
   }
 
+  // ---------- day-type sheet ----------
+
+  function buildTypeSheetHtml() {
+    const optionsHtml = ctx.dayTypes
+      .map((t) => {
+        const current = t.id === s.dayType;
+        return `<button type="button" class="type-option" role="radio" aria-checked="${current}" data-action="pick-type" data-type="${esc(t.id)}" data-current="${current}">
+            <span class="type-option-main">
+              <span class="type-option-label">${esc(t.label)}</span>
+              <span class="type-option-desc">${esc(ctx.dayTypeDescription(t.id))}</span>
+            </span>
+            <span class="type-check" aria-hidden="true">${ICON.check}</span>
+          </button>`;
+      })
+      .join('');
+    const useDefault = s.dayTypeSet
+      ? `<button type="button" class="sheet-btn sheet-btn-ghost type-default-btn" data-action="use-default-type">Use default (${esc(ctx.dayTypeLabel(s.dayTypeDefault))})</button>`
+      : '';
+    return `<div class="sheet-scrim" data-action="dismiss-sheet"></div>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" data-sheet="type">
+        <div class="sheet-grab" aria-hidden="true"></div>
+        <h2 class="sheet-title" id="sheet-title">Day type</h2>
+        <p class="sheet-text">Choose how ${esc(formatDayTitle(s.date))} is scored.</p>
+        <div class="type-options" role="radiogroup" aria-label="Day type">${optionsHtml}</div>
+        ${useDefault}
+        <div class="sheet-actions sheet-actions-single">
+          <button type="button" class="sheet-btn sheet-btn-ghost" data-action="dismiss-sheet">Cancel</button>
+        </div>
+      </div>`;
+  }
+
+  function openTypeSheet(trigger) {
+    if (!sheetEl) return;
+    if (sheetOpen) closeSheet({ restoreFocus: false });
+    lastSheetTrigger = trigger || null;
+    sheetMode = 'type';
+    sheetEl.innerHTML = buildTypeSheetHtml();
+    sheetEl.hidden = false;
+    sheetOpen = true;
+    document.body.classList.add('sheet-open');
+    const current = sheetEl.querySelector('.type-option[data-current="true"]') || sheetEl.querySelector('.type-option');
+    if (current) current.focus({ preventScroll: true });
+  }
+
   function closeSheet({ restoreFocus = false } = {}) {
     if (!sheetEl || !sheetOpen) return;
     sheetOpen = false;
+    sheetMode = null;
     sheetEl.classList.remove('is-open');
     sheetEl.hidden = true;
     sheetEl.innerHTML = '';
@@ -603,6 +733,10 @@ export function renderToday(root, { date, ctx }) {
       lastSheetTrigger.focus({ preventScroll: true });
     }
     lastSheetTrigger = null;
+  }
+
+  function focusTypeBtn() {
+    if (typeBtnEl && document.contains(typeBtnEl)) typeBtnEl.focus({ preventScroll: true });
   }
 
   function onSheetClick(ev) {
@@ -616,6 +750,15 @@ export function renderToday(root, { date, ctx }) {
       requestClosed(true);
       const reopen = closeCardEl && closeCardEl.querySelector('.reopen-btn');
       if (reopen) reopen.focus({ preventScroll: true });
+    } else if (action === 'pick-type') {
+      const typeId = actionEl.dataset.type;
+      closeSheet({ restoreFocus: false });
+      requestDayType(typeId);
+      focusTypeBtn();
+    } else if (action === 'use-default-type') {
+      closeSheet({ restoreFocus: false });
+      requestDayType(null);
+      focusTypeBtn();
     }
   }
   sheetEl.addEventListener('click', onSheetClick);
@@ -647,7 +790,8 @@ export function renderToday(root, { date, ctx }) {
     }
     const keys = Object.keys(s.pending);
     const hasClosed = s.pendingClosed !== undefined;
-    if (!keys.length && !hasClosed) return;
+    const hasDayType = s.pendingDayType !== undefined;
+    if (!keys.length && !hasClosed && !hasDayType) return;
     if (s.inFlight) {
       scheduleFlush(250);
       return;
@@ -655,14 +799,17 @@ export function renderToday(root, { date, ctx }) {
     const reqDate = s.date;
     const values = s.pending;
     const closedChange = s.pendingClosed;
+    const dayTypeChange = s.pendingDayType;
     s.pending = {};
     s.pendingClosed = undefined;
+    s.pendingDayType = undefined;
     const payload = {};
     if (keys.length) payload.values = values;
     if (hasClosed) payload.closed = closedChange;
+    if (hasDayType) payload.day_type = dayTypeChange;
 
     if (isOffline() || getQueued(reqDate)) {
-      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined);
+      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined, hasDayType ? dayTypeChange : undefined);
       setStatus('offline');
       if (!isOffline()) flushQueue();
       return;
@@ -679,9 +826,12 @@ export function renderToday(root, { date, ctx }) {
       }
       if (!s.alive) return;
       if (s.date === reqDate && res) {
+        const prevType = s.dayType;
+        const prevSet = s.dayTypeSet;
         applyDayMeta(res);
+        if (s.dayType !== prevType || s.dayTypeSet !== prevSet) rebuildDayTypeUi();
         refreshScores();
-        const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+        const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.pendingDayType !== undefined;
         if (more) {
           setStatus('saving');
           scheduleFlush(400);
@@ -694,10 +844,10 @@ export function renderToday(root, { date, ctx }) {
       }
     }).catch(() => {
       s.inFlight = false;
-      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined);
+      enqueue(reqDate, keys.length ? values : null, hasClosed ? closedChange : undefined, hasDayType ? dayTypeChange : undefined);
       if (!s.alive) return;
       setStatus('offline');
-      const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+      const more = Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.pendingDayType !== undefined;
       if (s.date === reqDate && more) scheduleFlush(400);
     });
   }
@@ -728,6 +878,28 @@ export function renderToday(root, { date, ctx }) {
     s.pendingClosed = next;
     setStatus(isOffline() ? 'offline' : 'saving');
     refreshCloseCard();
+    flushPending();
+  }
+
+  // Apply a day type locally straight away (hints, off rows, dots & sheets
+  // follow immediately), then PUT {day_type} (or queue it offline).
+  // target === null (or the date's default type) means "use default" (null on
+  // the wire). Never touches values or closed.
+  function requestDayType(target) {
+    const defaultId = s.dayTypeDefault;
+    let chosen = null; // value to send: null = back to default
+    if (target !== null && target !== undefined) {
+      if (!ctx.dayTypes.some((t) => t.id === target)) return;
+      chosen = target === defaultId ? null : target;
+    }
+    const nextType = chosen === null ? defaultId : chosen;
+    const nextSet = chosen !== null;
+    if (nextType === s.dayType && nextSet === s.dayTypeSet) return;
+    s.dayType = nextType;
+    s.dayTypeSet = nextSet;
+    s.pendingDayType = chosen;
+    setStatus(isOffline() ? 'offline' : 'saving');
+    rebuildDayTypeUi();
     flushPending();
   }
 
@@ -806,6 +978,10 @@ export function renderToday(root, { date, ctx }) {
       openCloseSheet(actionEl);
       return;
     }
+    if (action === 'open-type-sheet') {
+      openTypeSheet(actionEl);
+      return;
+    }
     if (action === 'reopen-day') {
       requestClosed(false);
       const closeBtn = closeCardEl && closeCardEl.querySelector('.close-btn');
@@ -881,7 +1057,7 @@ export function renderToday(root, { date, ctx }) {
 
   function onFocusOut(ev) {
     const t = ev.target;
-    if (t && t.matches && t.matches('.text-input') && !s.inFlight && (Object.keys(s.pending).length || s.pendingClosed !== undefined)) {
+    if (t && t.matches && t.matches('.text-input') && !s.inFlight && (Object.keys(s.pending).length || s.pendingClosed !== undefined || s.pendingDayType !== undefined)) {
       flushPending();
     }
   }
@@ -899,13 +1075,20 @@ export function renderToday(root, { date, ctx }) {
       const res = ev.response;
       s.seq += 1;
       saveDayCache(s.date, res);
+      const prevType = s.dayType;
+      const prevSet = s.dayTypeSet;
       s.scores = res.scores || s.scores;
       s.overall = res.overall || s.overall;
       s.updatedAt = res.updated_at || s.updatedAt;
       if (s.pendingClosed === undefined && !s.inFlight) s.closed = Boolean(res.closed);
+      if (s.pendingDayType === undefined && !s.inFlight) {
+        s.dayType = typeof res.day_type === 'string' ? res.day_type : s.dayTypeDefault;
+        s.dayTypeSet = Boolean(res.day_type_set);
+      }
+      if (s.dayType !== prevType || s.dayTypeSet !== prevSet) rebuildDayTypeUi();
       if (!s.inFlight) applyServerValues(res.values || {});
       refreshScores();
-      if (!s.inFlight && !Object.keys(s.pending).length && s.pendingClosed === undefined && !getQueued(s.date)) setStatus('saved');
+      if (!s.inFlight && !Object.keys(s.pending).length && s.pendingClosed === undefined && s.pendingDayType === undefined && !getQueued(s.date)) setStatus('saved');
     } else if (ev.type === 'queued' && ev.date === s.date) {
       setStatus('offline');
     } else if (ev.type === 'changed' && s.status === 'offline') {
@@ -915,9 +1098,8 @@ export function renderToday(root, { date, ctx }) {
 
   // ---------- initial state + first load ----------
 
+  rebuildDayTypeUi();
   setStatus(queuedAtStart ? 'offline' : 'idle');
-  refreshAllDone();
-  refreshCloseCard();
 
   const seqAtFetch = s.seq;
   api.getDay(date).then((day) => {
@@ -934,12 +1116,27 @@ export function renderToday(root, { date, ctx }) {
     } else if (s.pendingClosed === undefined) {
       s.closed = Boolean(day.closed);
     }
+    const prevType = s.dayType;
+    const prevSet = s.dayTypeSet;
+    if (q && Object.prototype.hasOwnProperty.call(q, 'day_type')) {
+      const qdt = q.day_type;
+      s.dayType = typeof qdt === 'string' ? qdt : s.dayTypeDefault;
+      s.dayTypeSet = typeof qdt === 'string';
+    } else if (s.pendingDayType !== undefined || s.inFlight) {
+      // Keep the optimistic local type until our PUT settles.
+      s.dayType = s.pendingDayType === undefined ? s.dayType : (s.pendingDayType === null ? s.dayTypeDefault : s.pendingDayType);
+      s.dayTypeSet = s.pendingDayType === undefined ? s.dayTypeSet : s.pendingDayType !== null;
+    } else {
+      s.dayType = typeof day.day_type === 'string' ? day.day_type : s.dayTypeDefault;
+      s.dayTypeSet = Boolean(day.day_type_set);
+    }
+    if (s.dayType !== prevType || s.dayTypeSet !== prevSet) rebuildDayTypeUi();
     refreshScores();
     if (q) {
       setStatus('offline');
       return;
     }
-    const busy = s.inFlight || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined;
+    const busy = s.inFlight || Object.keys(s.pending).length > 0 || s.pendingClosed !== undefined || s.pendingDayType !== undefined;
     if (!s.inFlight) applyServerValues(day.values || {});
     else refreshAllDots();
     if (!busy) setStatus(day.updated_at ? 'saved' : 'idle');
@@ -965,10 +1162,12 @@ export function renderToday(root, { date, ctx }) {
     unsubscribe();
     const keys = Object.keys(s.pending);
     const hasClosed = s.pendingClosed !== undefined;
-    if (keys.length || hasClosed) {
-      enqueue(s.date, keys.length ? s.pending : null, hasClosed ? s.pendingClosed : undefined);
+    const hasDayType = s.pendingDayType !== undefined;
+    if (keys.length || hasClosed || hasDayType) {
+      enqueue(s.date, keys.length ? s.pending : null, hasClosed ? s.pendingClosed : undefined, hasDayType ? s.pendingDayType : undefined);
       s.pending = {};
       s.pendingClosed = undefined;
+      s.pendingDayType = undefined;
       if (!isOffline()) flushQueue();
     }
   };

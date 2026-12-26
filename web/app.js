@@ -19,8 +19,10 @@ import {
 import {
   normalizeItems,
   normalizeWeekendDays,
-  isItemOff,
-  weekendOverrideFor,
+  normalizeDayTypes,
+  resolveTypeOverride,
+  dayTypeLabel,
+  dayTypeDescription,
 } from './js/status.js';
 import { todayISO, isValidISO, parseMonthKey, currentMonthKey, weekdayCode } from './js/dates.js';
 import { renderToday } from './js/today.js';
@@ -225,14 +227,25 @@ function startQueueSync() {
 function buildCtx(rawConfig, user, fromCache) {
   const items = normalizeItems(rawConfig.items);
   const weekendDays = normalizeWeekendDays(rawConfig.weekend_days);
+  const dayTypes = normalizeDayTypes(rawConfig.day_types);
+  const isWeekend = (iso) => weekendDays.has(weekdayCode(iso));
+  const defaultDayType = (iso) => (isWeekend(iso) ? 'off' : 'work');
   return {
     items,
     itemsById: new Map(items.map((it) => [it.id, it])),
     scoredItems: items.filter((it) => it.scored),
     weekendDays,
-    isWeekend: (iso) => weekendDays.has(weekdayCode(iso)),
-    isOff: (item, iso) => isItemOff(item, iso, weekendDays),
-    weekendOverride: (item, iso) => weekendOverrideFor(item, iso, weekendDays),
+    dayTypes,
+    isWeekend,
+    defaultDayType,
+    dayTypeLabel: (id) => dayTypeLabel(dayTypes, id),
+    dayTypeDescription,
+    // Effective-type-aware override helpers (v2.1 day types).
+    resolveOverride: (item, typeId) => resolveTypeOverride(item, typeId),
+    isOffForType: (item, typeId) => resolveTypeOverride(item, typeId).off,
+    // Legacy weekday-default helpers (kept for any older callers).
+    isOff: (item, iso) => resolveTypeOverride(item, defaultDayType(iso)).off,
+    weekendOverride: (item, iso) => resolveTypeOverride(item, defaultDayType(iso)).override,
     fromCache,
     multi: state.mode === 'multi',
     user: user ? { id: user.id, name: user.name } : null,
@@ -248,7 +261,7 @@ async function enterApp({ user = null } = {}) {
   try {
     const data = await api.getConfig();
     if (!data || !Array.isArray(data.items)) throw new Error('Unexpected config response');
-    rawConfig = { items: data.items, weekend_days: data.weekend_days };
+    rawConfig = { items: data.items, weekend_days: data.weekend_days, day_types: data.day_types };
     saveConfigCache(rawConfig);
   } catch (err) {
     if (err && err.status === 401) {

@@ -70,12 +70,28 @@ function mapDays(res) {
   return map;
 }
 
+// Effective day type for a calendar day: server-provided `day_type`, else the
+// weekday default (tolerates older server responses without day_type fields).
+function typeForDay(ctx, day, iso) {
+  return day && typeof day.day_type === 'string' ? day.day_type : ctx.defaultDayType(iso);
+}
+
+function dayTypeMeta(ctx, day, iso) {
+  const def = ctx.defaultDayType(iso);
+  const effective = day && typeof day.day_type === 'string' ? day.day_type : def;
+  const explicit = Boolean(day && day.day_type_set === true);
+  return { effective, explicit, changed: explicit && effective !== def };
+}
+
 function statusFor(ctx, day, key, iso) {
   if (key === 'overall') return day ? overallStatus(day) : 'none';
   const item = ctx.itemsById.get(key);
-  if (item && ctx.isOff(item, iso)) return 'off';
-  if (!day) return 'none';
-  return normalizeStatus(day.scores && day.scores[key] && day.scores[key].status);
+  if (day && day.scores && day.scores[key] && typeof day.scores[key].status === 'string') {
+    return normalizeStatus(day.scores[key].status);
+  }
+  if (item && !isItemActive(item, iso)) return 'inactive';
+  if (item && ctx.isOffForType(item, typeForDay(ctx, day, iso))) return 'off';
+  return 'none';
 }
 
 export function renderCalendar(root, { monthKey, ctx }) {
@@ -168,23 +184,31 @@ export function renderCalendar(root, { monthKey, ctx }) {
     noticeEl.textContent = "Offline — couldn't refresh calendar data.";
   }
 
-  function cellLabel(iso, status, day) {
+  function cellLabel(iso, status, day, typeInfo) {
     const long = formatLong(iso);
+    let base;
     if (selectedKey === 'overall') {
-      if (status === 'none') return `${long}: not logged`;
-      const score = day && day.overall ? day.overall.score : null;
-      if (status === 'in_progress') return `${long}: in progress${score != null ? ` ${pctText(score)}` : ''}`;
-      return `${long}: overall ${pctText(score)}`;
+      if (status === 'none') base = `${long}: not logged`;
+      else {
+        const score = day && day.overall ? day.overall.score : null;
+        base = status === 'in_progress'
+          ? `${long}: in progress${score != null ? ` ${pctText(score)}` : ''}`
+          : `${long}: overall ${pctText(score)}`;
+      }
+    } else {
+      base = `${long}: ${selectedLabel()} — ${statusWord(status)}`;
     }
-    return `${long}: ${selectedLabel()} — ${statusWord(status)}`;
+    if (typeInfo && typeInfo.explicit) base += `, day type: ${ctx.dayTypeLabel(typeInfo.effective)}`;
+    return base;
   }
 
   function renderLegend() {
     const item = selectedItem();
+    const changed = '<span class="legend-type"><i class="legend-mark" aria-hidden="true"></i>Changed day type</span>';
     if (!item) {
-      legendEl.innerHTML = '<span><i data-status="green"></i>80%+</span><span><i data-status="yellow"></i>55–79%</span><span><i data-status="red"></i>Below 55%</span><span><i data-status="pending"></i>In progress</span><span><i data-status="none"></i>Not logged</span>';
+      legendEl.innerHTML = `<span><i data-status="green"></i>80%+</span><span><i data-status="yellow"></i>55–79%</span><span><i data-status="red"></i>Below 55%</span><span><i data-status="pending"></i>In progress</span><span><i data-status="none"></i>Not logged</span>${changed}`;
     } else {
-      legendEl.innerHTML = '<span><i data-status="green"></i>Green</span><span><i data-status="yellow"></i>Yellow</span><span><i data-status="red"></i>Red</span><span><i data-status="pending"></i>Pending</span><span><i data-status="none"></i>Not logged</span>';
+      legendEl.innerHTML = `<span><i data-status="green"></i>Green</span><span><i data-status="yellow"></i>Yellow</span><span><i data-status="red"></i>Red</span><span><i data-status="pending"></i>Pending</span><span><i data-status="none"></i>Not logged</span>${changed}`;
     }
   }
 
@@ -201,8 +225,12 @@ export function renderCalendar(root, { monthKey, ctx }) {
       }
       const day = dayMap.get(iso);
       const status = statusFor(ctx, day, selectedKey, iso);
-      const label = cellLabel(iso, status, day);
-      cells.push(`<button type="button" class="cal-cell${iso === today ? ' is-today' : ''}" data-date="${iso}" data-status="${status}" aria-label="${esc(label)}"><span class="cal-num">${d}</span></button>`);
+      const typeInfo = dayTypeMeta(ctx, day, iso);
+      const label = cellLabel(iso, status, day, typeInfo);
+      const mark = typeInfo.changed ? '<span class="cal-mark" aria-hidden="true"></span>' : '';
+      const cls = `cal-cell${iso === today ? ' is-today' : ''}${typeInfo.changed ? ' has-type-mark' : ''}`;
+      const attrs = `data-date="${iso}" data-status="${status}" data-day-type="${esc(typeInfo.effective)}"${typeInfo.changed ? ' data-type-changed="true"' : ''}`;
+      cells.push(`<button type="button" class="${cls}" ${attrs} aria-label="${esc(label)}">${mark}<span class="cal-num">${d}</span></button>`);
     }
     gridEl.innerHTML = cells.join('');
     renderLegend();
@@ -226,15 +254,12 @@ export function renderCalendar(root, { monthKey, ctx }) {
       parts.push(`<span class="habit-label" role="rowheader" title="${esc(item.label)}">${esc(item.label)}</span>`);
       for (const d of dates) {
         const active = isItemActive(item, d);
-        const off = ctx.isOff(item, d);
         const day = map.get(d);
-        const status = !active
-          ? 'inactive'
-          : off
-            ? 'off'
-            : day
-              ? normalizeStatus(day.scores && day.scores[item.id] && day.scores[item.id].status)
-              : 'none';
+        const typeId = typeForDay(ctx, day, d);
+        let status;
+        if (!active) status = 'inactive';
+        else if (day && day.scores && day.scores[item.id] && typeof day.scores[item.id].status === 'string') status = normalizeStatus(day.scores[item.id].status);
+        else status = ctx.isOffForType(item, typeId) ? 'off' : 'none';
         const label = `${formatLong(d)} — ${item.label}: ${statusWord(status)}`;
         parts.push(`<button type="button" class="hcell${d === today ? ' is-today' : ''}" data-date="${d}" data-status="${status}" aria-label="${esc(label)}" title="${esc(label)}"></button>`);
       }

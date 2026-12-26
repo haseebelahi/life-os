@@ -125,6 +125,74 @@ export function weekendOverrideFor(item, iso, weekendDays) {
   return weekendDays.has(weekdayCode(iso)) ? w : null;
 }
 
+// ---------- v2.1 day types ----------
+
+export const DAY_TYPES = [
+  { id: 'work', label: 'Working day' },
+  { id: 'first_half_off', label: 'First half off' },
+  { id: 'second_half_off', label: 'Second half off' },
+  { id: 'off', label: 'Day off' },
+];
+
+export const DAY_TYPE_DESCRIPTIONS = {
+  work: 'Standard working-day targets.',
+  first_half_off: 'Morning off; work starts later in the day.',
+  second_half_off: 'Morning work, afternoon off; work end not expected.',
+  off: 'No work expected; relaxed day-off targets.',
+};
+
+export function normalizeDayTypes(list) {
+  const source = Array.isArray(list) ? list : [];
+  return DAY_TYPES.map((def) => {
+    const hit = source.find((entry) => entry && typeof entry === 'object' && entry.id === def.id);
+    const label = hit && typeof hit.label === 'string' && hit.label.trim() ? hit.label : def.label;
+    return { id: def.id, label };
+  });
+}
+
+export function dayTypeLabel(dayTypes, id) {
+  const hit = (Array.isArray(dayTypes) ? dayTypes : []).find((t) => t.id === id);
+  if (hit) return hit.label;
+  const fallback = DAY_TYPES.find((t) => t.id === id);
+  return fallback ? fallback.label : String(id || '');
+}
+
+export function dayTypeDescription(id) {
+  return DAY_TYPE_DESCRIPTIONS[id] || 'Scoring follows this day type.';
+}
+
+// Resolve an item's override for an effective day type `typeId`.
+// Lookup: item.day_types[typeId] if present; else if typeId === "off",
+// item.weekend if present; else the plain item.
+// The override is an object (shallow-merged over the item), "off" (not
+// expected → status off), or "weekend" (reuse item.weekend; no-op if none).
+// Returns { off, override, source } where source is "weekend" whenever the
+// item's weekend override is in use (so hints can say "day-off target").
+export function resolveTypeOverride(item, typeId) {
+  if (!item || !typeId) return { off: false, override: null, source: null };
+  const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+  const dt = item.day_types && typeof item.day_types === 'object' && !Array.isArray(item.day_types) ? item.day_types : null;
+  let raw;
+  let source = null;
+  if (hasOwn(dt, typeId)) {
+    raw = dt[typeId];
+    source = 'day_types';
+  } else if (typeId === 'off' && hasOwn(item, 'weekend') && item.weekend !== undefined) {
+    raw = item.weekend;
+    source = 'weekend';
+  } else {
+    return { off: false, override: null, source: null };
+  }
+  if (raw === 'weekend') {
+    if (!hasOwn(item, 'weekend') || item.weekend === undefined) return { off: false, override: null, source: null };
+    raw = item.weekend;
+    source = 'weekend';
+  }
+  if (raw === 'off') return { off: true, override: null, source };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return { off: false, override: raw, source };
+  return { off: false, override: null, source: null };
+}
+
 export function normalizeStatus(status) {
   return STATUSES.has(status) ? status : 'none';
 }

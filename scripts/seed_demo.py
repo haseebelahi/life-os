@@ -10,6 +10,9 @@ Creates ~75 days of history ending today:
 - ~85% of logged past days are closed; a few stay open; today is open and
   partially filled so the "in progress" state is visible
 - weekends follow weekend overrides/"off" items and are generally looser
+- a few days get explicit v2.1 day types with matching values: one working
+  Saturday (work_start/work_end expected) and weekdays for first_half_off
+  (late wake + ~14:00 work start), second_half_off and off
 - bad-night correlation: a late bedtime (past the rule's yellow threshold)
   leads to a later wake, more missed items, higher stress and more points on
   meal_levels items
@@ -221,16 +224,27 @@ def _generate_scale(rng: random.Random, eff: dict, late: bool, weekend: bool) ->
     return int(clamp(round(rng.gauss(mean, 0.8)), low, high))
 
 
-def make_day_values(rng: random.Random, day: date, cfg: dict) -> dict:
-    """Generate one realistic day's values for the active config."""
+def make_day_values(
+    rng: random.Random, day: date, cfg: dict, day_type: str | None = None
+) -> dict:
+    """Generate one realistic day's values for the active config + day type."""
     items = cfg["items"]
     weekend_days = cfg["weekend_days"]
     iso = day.isoformat()
-    weekend = scoring.is_weekend_day(iso, weekend_days)
+    effective_type = scoring.effective_day_type(iso, weekend_days, day_type)
+    # Looser day-level heuristics for days off and half days (not a working day).
+    weekend = effective_type in ("off", "first_half_off")
 
     active = [it for it in items if scoring.is_active(it, iso)]
-    off_ids = {it["id"] for it in active if scoring.is_off(it, iso, weekend_days)}
-    effective = {it["id"]: scoring.item_for_day(it, iso, weekend_days) for it in active}
+    off_ids = {
+        it["id"]
+        for it in active
+        if scoring.is_off(it, iso, weekend_days, day_type=day_type)
+    }
+    effective = {
+        it["id"]: scoring.item_for_day(it, iso, weekend_days, day_type=day_type)
+        for it in active
+    }
 
     values: dict = {}
 
@@ -341,36 +355,68 @@ def today_partial_values(rng: random.Random, day: date, cfg: dict) -> dict:
     return values
 
 
+def _pick_explicit_day_types(start: date, end: date) -> dict[date, str]:
+    """Pick a few demo days strictly before today with explicit day types.
+
+    Includes one working Saturday and one weekday each for first_half_off,
+    second_half_off and off (when those weekdays are in the seeded range).
+    """
+    candidates = [start + timedelta(days=i) for i in range((end - start).days)]
+    chosen: dict[date, str] = {}
+    saturdays = [d for d in candidates if d.weekday() == 5]
+    weekdays = [d for d in candidates if d.weekday() < 5]
+    if saturdays:
+        chosen[saturdays[-1]] = "work"
+    for type_id in ("first_half_off", "second_half_off", "off"):
+        free = [d for d in reversed(weekdays) if d not in chosen]
+        if free:
+            chosen[free[0]] = type_id
+    return chosen
+
+
 def seed_user(user_id: str, cfg: dict, days: int, end: date, seed_value: int) -> dict[str, int]:
     """Replace one user's days in the demo DB using that user's items config."""
     db.clear_days(user_id)
     rng = random.Random(seed_value)
     closed_rng = random.Random(seed_value + 1000)
     start = end - timedelta(days=days - 1)
+    explicit_types = _pick_explicit_day_types(start, end)
     stats = {"logged": 0, "skipped": 0, "closed": 0, "open_past": 0}
 
     current = start
     while current <= end:
         iso = current.isoformat()
+        explicit_type = explicit_types.get(current)
         if current == end:
             # Today stays open and partially filled so "in progress" is visible.
             db.save_day(
                 iso, today_partial_values(rng, current, cfg), closed=False, user_id=user_id
             )
             stats["logged"] += 1
-        elif rng.random() < 0.10:
-            # ~10% not logged.
-            stats["skipped"] += 1
         else:
-            values = make_day_values(rng, current, cfg)
-            # ~85% of logged past days are closed (night check-in); the rest stay open.
-            closed = closed_rng.random() < 0.85
-            db.save_day(iso, values, closed=closed, user_id=user_id)
-            stats["logged"] += 1
-            if closed:
-                stats["closed"] += 1
+            skip_roll = rng.random() < 0.10
+            if skip_roll and explicit_type is None:
+                # ~10% not logged (days with an explicit type are always logged).
+                stats["skipped"] += 1
             else:
-                stats["open_past"] += 1
+                values = make_day_values(rng, current, cfg, day_type=explicit_type)
+                # ~85% of logged past days are closed (night check-in); the rest stay open.
+                closed = closed_rng.random() < 0.85
+                if explicit_type is not None:
+                    db.save_day(
+                        iso,
+                        values,
+                        closed=closed,
+                        day_type=explicit_type,
+                        user_id=user_id,
+                    )
+                else:
+                    db.save_day(iso, values, closed=closed, user_id=user_id)
+                stats["logged"] += 1
+                if closed:
+                    stats["closed"] += 1
+                else:
+                    stats["open_past"] += 1
         current += timedelta(days=1)
 
     return stats

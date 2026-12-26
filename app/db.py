@@ -1,16 +1,18 @@
 """SQLite storage for Life OS (stdlib sqlite3, no ORM).
 
-v2 schema:
+v2.1 schema:
   days(user_id TEXT NOT NULL, date TEXT NOT NULL, values_json TEXT NOT NULL,
        updated_at TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
-       PRIMARY KEY (user_id, date))
+       day_type TEXT NULL, PRIMARY KEY (user_id, date))
   pins(user_id TEXT PRIMARY KEY, salt BLOB, hash BLOB, set_at TEXT)
   pin_failures(user_id TEXT PRIMARY KEY, count INTEGER, locked_until TEXT)
   sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, created_at TEXT, last_seen TEXT)
 
 Only logged days have a row; an empty values dict on an open day deletes the
 row so that "unlogged" is represented consistently (values {}, updated_at
-null, closed false). A closed day keeps its row even with no values.
+null, closed false). A closed day keeps its row even with no values, and a row
+with an explicit day_type is kept even when empty/not closed (it counts as not
+logged but the type survives clearing values/reopening).
 
 Old v1 databases (date primary key, with or without a ``closed`` column) are
 migrated in one transaction to the v2 ``(user_id, date)`` schema. All migrated
@@ -28,6 +30,10 @@ from pathlib import Path
 
 DEFAULT_DB_PATH = "data/lifeos.db"
 DEFAULT_USER_ID = "default"
+DAY_TYPE_IDS = ("work", "first_half_off", "second_half_off", "off")
+
+# Sentinel: "day_type not supplied" (distinct from explicit None = default).
+UNSET = object()
 
 _CREATE_DAYS_V2 = (
     "CREATE TABLE IF NOT EXISTS days ("
@@ -36,6 +42,7 @@ _CREATE_DAYS_V2 = (
     "values_json TEXT NOT NULL, "
     "updated_at TEXT NOT NULL, "
     "closed INTEGER NOT NULL DEFAULT 0, "
+    "day_type TEXT, "
     "PRIMARY KEY (user_id, date))"
 )
 
@@ -46,6 +53,7 @@ _CREATE_DAYS_NEW = (
     "values_json TEXT NOT NULL, "
     "updated_at TEXT NOT NULL, "
     "closed INTEGER NOT NULL DEFAULT 0, "
+    "day_type TEXT, "
     "PRIMARY KEY (user_id, date))"
 )
 
@@ -139,8 +147,9 @@ def init_db(migrate_user: str | None = None) -> None:
                     conn.execute("DROP TABLE IF EXISTS days_new")
                     conn.execute(_CREATE_DAYS_NEW)
                     conn.execute(
-                        "INSERT INTO days_new (user_id, date, values_json, updated_at, closed) "
-                        f"SELECT ?, date, values_json, updated_at, {closed_expr} FROM days",
+                        "INSERT INTO days_new "
+                        "(user_id, date, values_json, updated_at, closed, day_type) "
+                        f"SELECT ?, date, values_json, updated_at, {closed_expr}, NULL FROM days",
                         (user_id,),
                     )
                     conn.execute("DROP TABLE days")
@@ -149,9 +158,15 @@ def init_db(migrate_user: str | None = None) -> None:
                 except Exception:
                     conn.rollback()
                     raise
-            elif "closed" not in columns:
-                conn.execute("ALTER TABLE days ADD COLUMN closed INTEGER NOT NULL DEFAULT 0")
-                conn.commit()
+            else:
+                if "closed" not in columns:
+                    conn.execute(
+                        "ALTER TABLE days ADD COLUMN closed INTEGER NOT NULL DEFAULT 0"
+                    )
+                    conn.commit()
+                if "day_type" not in columns:
+                    conn.execute("ALTER TABLE days ADD COLUMN day_type TEXT")
+                    conn.commit()
         _ensure_auth_tables(conn)
     finally:
         conn.close()
@@ -176,37 +191,52 @@ def _loads(raw: str) -> dict:
 # --- days -------------------------------------------------------------------
 
 
-def get_day(date: str, user_id: str = DEFAULT_USER_ID) -> tuple[dict, str | None, bool]:
-    """Return (values, updated_at, closed); unlogged -> ({}, None, False)."""
+def get_day(
+    date: str, user_id: str = DEFAULT_USER_ID
+) -> tuple[dict, str | None, bool, str | None]:
+    """Return (values, updated_at, closed, explicit_day_type).
+
+    Unlogged -> ({}, None, False, None).
+    """
     conn = connect()
     try:
         row = conn.execute(
-            "SELECT values_json, updated_at, closed FROM days "
+            "SELECT values_json, updated_at, closed, day_type FROM days "
             "WHERE user_id = ? AND date = ?",
             (user_id, date),
         ).fetchone()
     finally:
         conn.close()
     if row is None:
-        return {}, None, False
-    return _loads(row["values_json"]), row["updated_at"], bool(row["closed"])
+        return {}, None, False, None
+    return (
+        _loads(row["values_json"]),
+        row["updated_at"],
+        bool(row["closed"]),
+        row["day_type"],
+    )
 
 
 def get_days(
     start: str, end: str, user_id: str = DEFAULT_USER_ID
-) -> dict[str, tuple[dict, str, bool]]:
-    """Return {date: (values, updated_at, closed)} for one user's days in range."""
+) -> dict[str, tuple[dict, str, bool, str | None]]:
+    """Return {date: (values, updated_at, closed, explicit_day_type)} in range."""
     conn = connect()
     try:
         rows = conn.execute(
-            "SELECT date, values_json, updated_at, closed FROM days "
+            "SELECT date, values_json, updated_at, closed, day_type FROM days "
             "WHERE user_id = ? AND date >= ? AND date <= ?",
             (user_id, start, end),
         ).fetchall()
     finally:
         conn.close()
     return {
-        row["date"]: (_loads(row["values_json"]), row["updated_at"], bool(row["closed"]))
+        row["date"]: (
+            _loads(row["values_json"]),
+            row["updated_at"],
+            bool(row["closed"]),
+            row["day_type"],
+        )
         for row in rows
     }
 
@@ -216,32 +246,44 @@ def save_day(
     updates: dict | None = None,
     *,
     closed: bool | None = None,
+    day_type: str | None | object = UNSET,
     user_id: str = DEFAULT_USER_ID,
-) -> tuple[dict, str | None, bool]:
-    """Merge value updates and/or a closed flag into one user's stored day.
+) -> tuple[dict, str | None, bool, str | None]:
+    """Merge value updates, closed flag and/or day_type into a stored day.
 
     - ``updates``: keys present overwrite; a None value deletes the key.
     - ``closed``: True/False sets the flag; None leaves it unchanged. Closing a
       date with no row creates the row (even if there are no values).
+    - ``day_type``: string sets an explicit day type, None resets it to the
+      default (NULL), UNSET leaves it unchanged.
     - Values updates never silently reopen a closed day; reopening requires
       ``closed=False``.
-    - An open day with no values left has its row removed (unlogged).
+    - A row is kept if it has values, is closed, or has an explicit day_type.
+      A row with only a day_type counts as not logged but is never deleted by
+      clearing values or reopening.
 
-    Returns (values, updated_at, closed).
+    Returns (values, updated_at, closed, explicit_day_type).
     """
+    if day_type is not UNSET and day_type is not None:
+        if day_type not in DAY_TYPE_IDS:
+            raise ValueError(f"unknown day type: {day_type!r}")
+
     conn = connect()
     try:
         with conn:
             row = conn.execute(
-                "SELECT values_json, closed FROM days WHERE user_id = ? AND date = ?",
+                "SELECT values_json, closed, day_type FROM days "
+                "WHERE user_id = ? AND date = ?",
                 (user_id, date),
             ).fetchone()
             if row is not None:
                 values = _loads(row["values_json"])
                 is_closed = bool(row["closed"])
+                stored_day_type = row["day_type"]
             else:
                 values = {}
                 is_closed = False
+                stored_day_type = None
 
             if updates:
                 for key, value in updates.items():
@@ -253,29 +295,35 @@ def save_day(
             if closed is not None:
                 is_closed = closed
 
-            if not values and not is_closed:
+            if day_type is not UNSET:
+                stored_day_type = day_type
+
+            if not values and not is_closed and stored_day_type is None:
                 conn.execute(
                     "DELETE FROM days WHERE user_id = ? AND date = ?", (user_id, date)
                 )
-                return {}, None, False
+                return {}, None, False, None
 
             updated_at = _now_iso()
             conn.execute(
-                "INSERT INTO days (user_id, date, values_json, updated_at, closed) "
-                "VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO days "
+                "(user_id, date, values_json, updated_at, closed, day_type) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(user_id, date) DO UPDATE SET "
                 "values_json = excluded.values_json, "
                 "updated_at = excluded.updated_at, "
-                "closed = excluded.closed",
+                "closed = excluded.closed, "
+                "day_type = excluded.day_type",
                 (
                     user_id,
                     date,
                     json.dumps(values, ensure_ascii=False, separators=(",", ":")),
                     updated_at,
                     1 if is_closed else 0,
+                    stored_day_type,
                 ),
             )
-            return values, updated_at, is_closed
+            return values, updated_at, is_closed, stored_day_type
     finally:
         conn.close()
 

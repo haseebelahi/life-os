@@ -22,6 +22,7 @@ OVERALL_MIN_ITEMS = 3
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+DAY_TYPE_IDS = ("work", "first_half_off", "second_half_off", "off")
 
 
 def parse_time(value: str) -> int:
@@ -75,22 +76,81 @@ def is_weekend_day(
     return WEEKDAY_CODES[weekday] in set(weekend_days)
 
 
-def is_off(item: dict, day: str | date_cls, weekend_days=None) -> bool:
-    """True when the item is not expected on this date (weekend "off")."""
-    return is_weekend_day(day, weekend_days) and item.get("weekend") == "off"
+def effective_day_type(
+    day: str | date_cls,
+    weekend_days: list[str] | set[str] | None = None,
+    explicit_day_type: str | None = None,
+) -> str:
+    """Effective day type for a date.
 
-
-def item_for_day(item: dict, day: str | date_cls, weekend_days=None) -> dict:
-    """Return the item definition effective on this date.
-
-    On weekend days, an object-valued ``weekend`` override is shallow-merged
-    over the normal definition (e.g. replaces ``rule`` and/or ``target``).
+    Explicit stored type wins; otherwise the default is ``off`` on configured
+    weekend_days and ``work`` on other days. A weekend explicitly set to
+    ``work`` is therefore scored with weekday rules.
     """
-    if is_weekend_day(day, weekend_days):
-        weekend = item.get("weekend")
-        if isinstance(weekend, dict):
-            return {**item, **weekend}
-    return item
+    if explicit_day_type is not None:
+        if explicit_day_type not in DAY_TYPE_IDS:
+            raise ValueError(f"unknown day type: {explicit_day_type!r}")
+        return explicit_day_type
+    return "off" if is_weekend_day(day, weekend_days) else "work"
+
+
+def _resolve_override(item: dict, day_type: str) -> tuple[bool, dict]:
+    """Resolve an item for an effective day type -> (is_off, effective_item).
+
+    Lookup order: ``item.day_types[day_type]`` if present; else if day_type is
+    ``off``, the legacy ``item.weekend``; else the plain item.
+    """
+    day_types = item.get("day_types")
+    if isinstance(day_types, dict) and day_type in day_types:
+        override = day_types[day_type]
+        if override == "off":
+            return True, item
+        if override == "weekend":
+            # Reuse this item's legacy weekend override; no-op if it has none.
+            legacy = item.get("weekend")
+            if legacy == "off":
+                return True, item
+            if isinstance(legacy, dict):
+                return False, {**item, **legacy}
+            return False, item
+        if isinstance(override, dict):
+            return False, {**item, **override}
+        return False, item
+    if day_type == "off":
+        legacy = item.get("weekend")
+        if legacy == "off":
+            return True, item
+        if isinstance(legacy, dict):
+            return False, {**item, **legacy}
+    return False, item
+
+
+def is_off(
+    item: dict,
+    day: str | date_cls,
+    weekend_days=None,
+    day_type: str | None = None,
+) -> bool:
+    """True when the item is not expected on this date for the day type."""
+    effective_type = effective_day_type(day, weekend_days, day_type)
+    return _resolve_override(item, effective_type)[0]
+
+
+def item_for_day(
+    item: dict,
+    day: str | date_cls,
+    weekend_days=None,
+    day_type: str | None = None,
+) -> dict:
+    """Return the item definition effective on this date/day type.
+
+    Override objects (from ``day_types`` or legacy ``weekend``) are
+    shallow-merged over the normal definition (e.g. replaces ``rule`` and/or
+    ``target``). ``"weekend"`` overrides reuse the item's legacy ``weekend``
+    value; ``"off"`` is reported separately via :func:`is_off`.
+    """
+    effective_type = effective_day_type(day, weekend_days, day_type)
+    return _resolve_override(item, effective_type)[1]
 
 
 def score_item(
@@ -101,14 +161,17 @@ def score_item(
     closed: bool = False,
     is_today: bool = False,
     weekend_days: list[str] | set[str] | None = None,
+    day_type: str | None = None,
 ) -> dict:
     """Score a single item for one day.
 
     Returns ``{"status": str, "score": float | None}``.
 
-    - Weekend ``off`` items: status ``off`` (score null) regardless of value,
-      closed flag or today rules — like ``inactive``, never counted or red.
-    - Weekend object overrides (rule/target) apply on configured weekend dates.
+    - ``off`` items (weekend legacy or day_types override): status ``off``
+      (score null) regardless of value, closed flag or today rules — like
+      ``inactive``, never counted or red.
+    - Day-type / weekend object overrides (rule/target) apply on the effective
+      day type for the date.
     - Open day: a missing/None value is ``none`` (never red) — missing != failed.
     - Closed day: every scored, active item with no value (or an empty /
       unusable value) is ``red`` (missed, score 0).
@@ -117,10 +180,11 @@ def score_item(
     """
     if not is_active(item, day):
         return {"status": "inactive", "score": None}
-    if is_off(item, day, weekend_days):
+    effective_type = effective_day_type(day, weekend_days, day_type)
+    off, effective = _resolve_override(item, effective_type)
+    if off:
         return {"status": "off", "score": None}
 
-    effective = item_for_day(item, day, weekend_days)
     if not effective.get("scored", True):
         return {"status": "none", "score": None}
 
@@ -237,6 +301,7 @@ def score_day(
     closed: bool = False,
     is_today: bool = False,
     weekend_days: list[str] | set[str] | None = None,
+    day_type: str | None = None,
 ) -> tuple[dict, dict]:
     """Compute per-item scores and the overall score for one day.
 
@@ -247,8 +312,8 @@ def score_day(
     - Closed day: missing scored active items are red and count in the mean.
     - Today (open): overall status is always ``in_progress``; its score is the
       computed mean when available, else null.
-    - Weekend days: ``weekend`` overrides (rule/target) and ``"off"`` items
-      apply based on the logged date.
+    - Day type (v2.1): explicit or default effective type selects item
+      overrides; a weekend explicitly set to ``work`` uses weekday rules.
     """
     values = values if isinstance(values, dict) else {}
     day_iso = _iso_date(day)
@@ -264,9 +329,10 @@ def score_day(
             closed=closed,
             is_today=is_today,
             weekend_days=weekend_days,
+            day_type=day_type,
         )
         scores[item["id"]] = result
-        if item.get("scored", True) and result["status"] in STATUS_SCORES:
+        if result["status"] in STATUS_SCORES:
             numeric_scores.append(result["score"])
 
     if len(numeric_scores) < OVERALL_MIN_ITEMS:

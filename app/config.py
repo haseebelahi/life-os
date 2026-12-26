@@ -27,6 +27,59 @@ DEFAULT_WEEKEND_DAYS = ["sat", "sun"]
 WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 USER_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 
+# v2.1 day types: fixed ids, built into the backend (same for all users).
+DAY_TYPES = [
+    {"id": "work", "label": "Working day"},
+    {"id": "first_half_off", "label": "First half off"},
+    {"id": "second_half_off", "label": "Second half off"},
+    {"id": "off", "label": "Day off"},
+]
+DAY_TYPE_IDS = tuple(day_type["id"] for day_type in DAY_TYPES)
+DAY_TYPE_OVERRIDE_STRINGS = ("off", "weekend")
+
+
+def _validate_item_overrides(item: dict, source: Path) -> None:
+    """Validate weekend/day_types overrides at config load time."""
+    if not isinstance(item, dict):
+        raise ValueError(f"{source}: every item must be an object")
+    item_id = item.get("id", "<unknown>")
+
+    weekend = item.get("weekend")
+    if weekend is not None:
+        if isinstance(weekend, str):
+            if weekend != "off":
+                raise ValueError(
+                    f"{source}: item {item_id!r}: unknown weekend override {weekend!r} "
+                    "(expected 'off' or an object)"
+                )
+        elif not isinstance(weekend, dict):
+            raise ValueError(
+                f"{source}: item {item_id!r}: weekend must be 'off' or an object"
+            )
+
+    day_types = item.get("day_types")
+    if day_types is not None:
+        if not isinstance(day_types, dict):
+            raise ValueError(f"{source}: item {item_id!r}: day_types must be an object")
+        for type_id, override in day_types.items():
+            if type_id not in DAY_TYPE_IDS:
+                raise ValueError(
+                    f"{source}: item {item_id!r}: unknown day type {type_id!r} in day_types "
+                    f"(known: {', '.join(DAY_TYPE_IDS)})"
+                )
+            if isinstance(override, str):
+                if override not in DAY_TYPE_OVERRIDE_STRINGS:
+                    raise ValueError(
+                        f"{source}: item {item_id!r}: unknown day_types override "
+                        f"{override!r} for {type_id!r} "
+                        "(expected 'off', 'weekend', or an object)"
+                    )
+            elif not isinstance(override, dict):
+                raise ValueError(
+                    f"{source}: item {item_id!r}: invalid day_types override for "
+                    f"{type_id!r} (expected 'off', 'weekend', or an object)"
+                )
+
 
 def resolve_config_path(path: str | Path | None = None) -> Path:
     if path is not None:
@@ -56,6 +109,8 @@ def load_config(path: str | Path | None = None) -> dict:
         weekend_days = DEFAULT_WEEKEND_DAYS
     if not isinstance(items, list):
         raise ValueError(f"{source}: expected a list of items")
+    for item in items:
+        _validate_item_overrides(item, source)
     if not isinstance(weekend_days, list) or not all(
         isinstance(day, str) and day in WEEKDAY_CODES for day in weekend_days
     ):
@@ -63,7 +118,11 @@ def load_config(path: str | Path | None = None) -> dict:
             f"{source}: weekend_days must be a list of weekday codes "
             f"({', '.join(WEEKDAY_CODES)})"
         )
-    return {"items": items, "weekend_days": list(weekend_days)}
+    return {
+        "items": items,
+        "weekend_days": list(weekend_days),
+        "day_types": [dict(day_type) for day_type in DAY_TYPES],
+    }
 
 
 def load_items(path: str | Path | None = None) -> list[dict]:

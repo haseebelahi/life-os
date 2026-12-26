@@ -11,6 +11,7 @@ Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML
 - **Close day** — a night check-in closes the day: scored items you left untouched are marked missed. Days can be reopened, and values can still be edited after closing.
 - **In progress today** — for today's open day the overall chip shows `In progress`; checklists that are not complete yet show a neutral `pending` status instead of red, while explicit misses (a false bool, a late time, too many points) still count.
 - **Weekends** — `weekend_days` marks selected weekdays as weekend. Items can be switched off (`"weekend": "off"`) or given overridden rules/targets, and off items are shown in a muted "Not expected today" row rather than scored.
+- **Day types** — each day can override its type: `work` (Working day), `first_half_off` (First half off), `second_half_off` (Second half off) or `off` (Day off). Half days, days off and working weekends are scored against matching targets, configurable per item via `day_types` overrides.
 - **Temporary items** — `active_from` / `active_to` limit an item to a date range.
 - **Calendar** — month heatmap of the overall score, item selector (`Overall` plus each scored item), and a compact habit strip for recent history.
 - **Insights** — last 7 / 30 days, per-item completion percentage over days with a real score, logged-days count, and a small inline-SVG trend chart for scale items (stress / energy / mood when present in your config).
@@ -124,7 +125,7 @@ uv run python scripts/seed_demo.py --db data/demo.db --days 75
 uv run python scripts/seed_demo.py --db data/demo.db --days 75 --user alex
 ```
 
-In single-user mode `--user` tags the seeded rows with that user id instead of `default` (handy for testing).
+In single-user mode `--user` tags the seeded rows with that user id instead of `default` (handy for testing). The seeder also gives a few past days explicit day types with matching values (one working Saturday plus `first_half_off`, `second_half_off` and `off` weekdays when the date range allows).
 
 ## Configuration reference
 
@@ -160,9 +161,26 @@ The file is a JSON object with two top-level keys:
 | `rule` | Scoring rule object, interpreted by kind (see below). |
 | `active_from` / `active_to` | Optional ISO dates (`YYYY-MM-DD`). The item only counts inside the inclusive range; outside it its status is `inactive`. |
 | `scored` | Boolean, default `true`. Set `false` to track a value (for example a scale or note) without including it in scores or the overall score. |
-| `weekend` | Optional. Either `"off"` (not expected on weekend dates; never scored or red, though a value may still be logged and stored) or an object of overrides shallow-merged over the item on weekend dates, e.g. `{"target": "08:30", "rule": {...}}`. |
+| `weekend` | Optional legacy day-off override: either `"off"` (not expected on a day off; never scored or red, though a value may still be logged and stored) or an object of overrides shallow-merged over the item, e.g. `{"target": "08:30", "rule": {...}}`. Applied when the effective day type is `off` (unless `day_types.off` is set) and reused by `"weekend"` day-type overrides. |
+| `day_types` | Optional map of day type id → override. Override is an object shallow-merged over the item (same as `weekend`), `"off"` (not expected → status `off`), or `"weekend"` (reuse this item's `weekend` value; no-op if it has none). Unknown type ids or override strings fail clearly at config load. |
 
-The weekend rule is evaluated against the **logged date**: if `bedtime` is logged on a Saturday or Sunday, its weekend override applies (covering Friday and Saturday nights).
+The weekend rule is evaluated against the **logged date**: if `bedtime` is logged on a Saturday or Sunday, its day-off override applies (covering Friday and Saturday nights).
+
+### Day types
+
+Fixed type ids (built into the backend, same for all users; `GET /api/config` returns them as `day_types` in this order):
+
+| id | label |
+|---|---|
+| `work` | Working day |
+| `first_half_off` | First half off |
+| `second_half_off` | Second half off |
+| `off` | Day off |
+
+- **Effective type** of a date = the stored explicit type, else the default: `off` on configured `weekend_days`, `work` otherwise. A weekend explicitly set to `work` is scored with weekday rules.
+- **Lookup** for effective type `T`: `item.day_types[T]` if present; else if `T == "off"`, legacy `item.weekend` if present; else the plain item. This means existing configs with only `weekend` keep working unchanged.
+- **Storage/API:** `days.day_type` (nullable; null = default; migrated with `ALTER TABLE`). `PUT /api/day/{date}` accepts `"day_type": "<id>" | null` alone or alongside `values`/`closed`; null resets to default. Unknown ids return `400`. Changing the type never alters stored values or the closed flag; scores are recomputed on read immediately, including on closed and past days.
+- Day and range responses include `day_type` (effective) and `day_type_set` (whether an explicit type is stored). A row with only a `day_type` (no values, not closed) counts as **not logged**, but is kept — clearing the last value or reopening the day does not delete a row whose type is set.
 
 ### Value shapes
 
@@ -190,7 +208,7 @@ The weekend rule is evaluated against the **logged date**: if `bedtime` is logge
 
 ### Scoring rules
 
-- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on a weekend date), and `pending` (today-open incomplete checklist; score `null`).
+- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on that date / day type), and `pending` (today-open incomplete checklist; score `null`).
 - **Missing is not failed**: on an open day an item with no value is `none`, never red. A day with no entry is unlogged.
 - **Overall** = mean of real item scores (`green`/`yellow`/`red`) of scored, active, non-off items. `>= 0.8` green, `>= 0.55` yellow, else red. With fewer than 3 real scores there is no numeric overall score (`score: null`).
 - **Closed day**: every scored, active item with no value becomes `red` (missed). Off and inactive items stay `off` / `inactive` and are excluded.
@@ -219,12 +237,12 @@ All responses are JSON. Dates are `YYYY-MM-DD`; invalid dates and unknown item i
 | `POST /api/session` | Multi mode, public. Body `{"user_id", "pin"}` (4-digit string). First call for a user with no PIN sets it; otherwise verifies it. Returns `{"token", "user": {"id", "name"}}`. `400` bad format, `401` wrong PIN, `404` unknown user, `423` locked with `retry_after_seconds`. |
 | `GET /api/session` | Bearer: current `{"user": {"id", "name"}}`. |
 | `DELETE /api/session` | Bearer: removes the current session token (switch user) → `{"ok": true}`. |
-| `GET /api/config` | `{"items": [...], "weekend_days": [...]}` — all item definitions and weekend codes (the signed-in user's items file in multi mode). |
-| `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`. |
-| `PUT /api/day/{date}` | Body `{"values": {...}}` and/or `{"closed": true | false}`. `values` merges per item (keys overwrite; `null` deletes a key). Closing a day with no row creates it; closing does not require values. Returns the same shape as GET. |
-| `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. |
+| `GET /api/config` | `{"items": [...], "weekend_days": [...], "day_types": [{"id", "label"}]}` — all item definitions, weekend codes and fixed day types in order (the signed-in user's items file in multi mode). |
+| `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed", "day_type", "day_type_set"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`; `day_type` is the effective type and `day_type_set` is whether an explicit type is stored. |
+| `PUT /api/day/{date}` | Body `{"values": {...}}`, `{"closed": true | false}` and/or `{"day_type": "<id>" | null}`. `values` merges per item (keys overwrite; `null` deletes a key). Closing a day with no row creates it; closing does not require values. `day_type: null` resets to the date default; changing it never alters `values`/`closed` and rescores immediately. Returns the same shape as GET. |
+| `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "day_type", "day_type_set", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. A row with only an explicit `day_type` reports `logged: false` but keeps `day_type_set: true`. |
 
-Scores are computed on read from the stored values, current config and date context (closed / today / weekend), so no re-scoring is needed after a threshold change.
+Scores are computed on read from the stored values, current config and date context (closed / today / effective day type), so no re-scoring is needed after a threshold or day-type change.
 
 ## Deployment notes
 

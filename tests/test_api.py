@@ -118,7 +118,18 @@ def test_get_unlogged_day(client):
     assert body["closed"] is False
     assert body["updated_at"] is None
     assert body["overall"] == {"status": "none", "score": None}
-    assert set(body.keys()) == {"date", "values", "scores", "overall", "updated_at", "closed"}
+    assert body["day_type"] == "work"
+    assert body["day_type_set"] is False
+    assert set(body.keys()) == {
+        "date",
+        "values",
+        "scores",
+        "overall",
+        "updated_at",
+        "closed",
+        "day_type",
+        "day_type_set",
+    }
     assert len(body["scores"]) == 14
     for item_id, entry in body["scores"].items():
         assert entry == {"status": "none", "score": None}, item_id
@@ -298,7 +309,18 @@ def test_range_inclusive_and_ordered(client):
     assert d18["scores"]["vitamins"]["status"] == "red"
     # Only two scored values -> overall none
     assert d18["overall"] == {"status": "none", "score": None}
-    assert set(d18.keys()) == {"date", "logged", "closed", "overall", "scores", "values"}
+    assert d18["day_type"] == "work"
+    assert d18["day_type_set"] is False
+    assert set(d18.keys()) == {
+        "date",
+        "logged",
+        "closed",
+        "day_type",
+        "day_type_set",
+        "overall",
+        "scores",
+        "values",
+    }
 
 
 def test_range_physio_inactive_before_active_from(client):
@@ -355,18 +377,26 @@ def test_db_uses_wal_and_single_days_table(tmp_path, monkeypatch):
         tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
         columns = [row[1] for row in conn.execute("PRAGMA table_info(days)")]
         row = conn.execute(
-            "SELECT user_id, date, values_json, updated_at, closed FROM days"
+            "SELECT user_id, date, values_json, updated_at, closed, day_type FROM days"
         ).fetchone()
     finally:
         conn.close()
     assert mode.lower() == "wal"
     assert "days" in tables
-    assert columns == ["user_id", "date", "values_json", "updated_at", "closed"]
+    assert columns == [
+        "user_id",
+        "date",
+        "values_json",
+        "updated_at",
+        "closed",
+        "day_type",
+    ]
     assert row[0] == "default"
     assert row[1] == DAY
     assert row[2] == '{"vitamins":true}'
     assert row[3]
     assert row[4] == 0
+    assert row[5] is None
 
 
 # --- v1.1: closed days ------------------------------------------------------
@@ -699,12 +729,19 @@ def test_migrates_old_db_without_closed_column(tmp_path, monkeypatch):
     try:
         columns = [row[1] for row in conn.execute("PRAGMA table_info(days)")]
         migrated = conn.execute(
-            "SELECT user_id, closed FROM days WHERE date = ?", (FRIDAY,)
+            "SELECT user_id, closed, day_type FROM days WHERE date = ?", (FRIDAY,)
         ).fetchone()
     finally:
         conn.close()
-    assert columns == ["user_id", "date", "values_json", "updated_at", "closed"]
-    assert migrated == ("default", 0)
+    assert columns == [
+        "user_id",
+        "date",
+        "values_json",
+        "updated_at",
+        "closed",
+        "day_type",
+    ]
+    assert migrated == ("default", 0, None)
 
 
 # --- v1.2: weekends ----------------------------------------------------------

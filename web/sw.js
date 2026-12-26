@@ -5,7 +5,7 @@
 // Bump CACHE_VERSION whenever any shell file changes (and make sure every SHELL
 // entry actually exists in web/).
 
-const CACHE_VERSION = 'lifeos-shell-v5';
+const CACHE_VERSION = 'lifeos-shell-v6';
 const API_CACHE = 'lifeos-api-v1';
 
 const SHELL = [
