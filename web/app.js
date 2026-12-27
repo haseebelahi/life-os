@@ -228,6 +228,8 @@ function buildCtx(rawConfig, user, fromCache) {
   const items = normalizeItems(rawConfig.items);
   const weekendDays = normalizeWeekendDays(rawConfig.weekend_days);
   const dayTypes = normalizeDayTypes(rawConfig.day_types);
+  // Per-person display flag; missing defaults to true (show the day-type control).
+  const showDayType = rawConfig.show_day_type !== false;
   const isWeekend = (iso) => weekendDays.has(weekdayCode(iso));
   const defaultDayType = (iso) => (isWeekend(iso) ? 'off' : 'work');
   return {
@@ -236,6 +238,7 @@ function buildCtx(rawConfig, user, fromCache) {
     scoredItems: items.filter((it) => it.scored),
     weekendDays,
     dayTypes,
+    showDayType,
     isWeekend,
     defaultDayType,
     dayTypeLabel: (id) => dayTypeLabel(dayTypes, id),
@@ -261,7 +264,7 @@ async function enterApp({ user = null } = {}) {
   try {
     const data = await api.getConfig();
     if (!data || !Array.isArray(data.items)) throw new Error('Unexpected config response');
-    rawConfig = { items: data.items, weekend_days: data.weekend_days, day_types: data.day_types };
+    rawConfig = { items: data.items, weekend_days: data.weekend_days, day_types: data.day_types, show_day_type: data.show_day_type };
     saveConfigCache(rawConfig);
   } catch (err) {
     if (err && err.status === 401) {

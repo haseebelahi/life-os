@@ -11,7 +11,7 @@ Item statuses:
 from __future__ import annotations
 
 import re
-from datetime import date as date_cls
+from datetime import date as date_cls, timedelta
 from typing import Any
 
 STATUS_SCORES: dict[str, float] = {"green": 1.0, "yellow": 0.5, "red": 0.0}
@@ -136,6 +136,158 @@ def is_off(
     return _resolve_override(item, effective_type)[0]
 
 
+# --- v2.3 weekly targets -----------------------------------------------------
+
+
+def weekly_target_of(item: dict) -> int | None:
+    """Return the validated weekly target for a bool item, else None."""
+    value = item.get("weekly_target")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 1 <= value <= 6 and item.get("type") == "bool":
+        return value
+    return None
+
+
+def week_dates(day: str | date_cls) -> list[str]:
+    """The seven ISO dates (Monday..Sunday) of the week containing ``day``."""
+    d = date_cls.fromisoformat(_iso_date(day))
+    monday = d - timedelta(days=d.weekday())
+    return [(monday + timedelta(days=i)).isoformat() for i in range(7)]
+
+
+def week_bounds(day: str | date_cls) -> tuple[str, str]:
+    dates = week_dates(day)
+    return dates[0], dates[-1]
+
+
+def _week_facts(
+    target_iso: str,
+    d_iso: str,
+    values: dict,
+    closed: bool,
+    day_type: str | None,
+    week_context: dict | None,
+) -> tuple[dict, bool, str | None]:
+    """(values, closed, stored day_type) for a day in the week."""
+    if d_iso == target_iso:
+        return values, bool(closed), day_type
+    entry = (week_context or {}).get(d_iso)
+    if not isinstance(entry, dict):
+        return {}, False, None
+    vals = entry.get("values")
+    return (
+        vals if isinstance(vals, dict) else {},
+        bool(entry.get("closed")),
+        entry.get("day_type"),
+    )
+
+
+def _score_weekly_item(
+    item: dict,
+    target_iso: str,
+    values: dict | None,
+    *,
+    closed: bool = False,
+    weekend_days: list[str] | set[str] | None = None,
+    day_type: str | None = None,
+    week_context: dict | None = None,
+) -> tuple[dict, dict]:
+    """Score a weekly-target bool item on ``target_iso``.
+
+    Returns ``(result, weekly_info)``:
+    - done -> green; miss -> rest while the week's misses up to and including
+      the date are <= (7 - target), otherwise red. Open untouched days are not
+      misses. Days outside the active range or where the item is off are
+      ignored entirely.
+    - weekly_info: {"done", "target", "rests_left"} for the week up to and
+      including the date (rests_left never negative).
+    """
+    target = weekly_target_of(item)
+    assert target is not None
+    values = values if isinstance(values, dict) else {}
+    allowed_rest = 7 - target
+    done = 0
+    misses = 0
+    target_state = "none"  # done | miss | open_missing | ignored | other
+    for d in week_dates(target_iso):
+        if d > target_iso:
+            break
+        if not is_active(item, d):
+            if d == target_iso:
+                target_state = "inactive"
+            continue
+        d_values, d_closed, d_day_type = _week_facts(target_iso, d, values, closed, day_type, week_context)
+        eff_type = effective_day_type(d, weekend_days, d_day_type)
+        off, _ = _resolve_override(item, eff_type)
+        if off:
+            if d == target_iso:
+                target_state = "off"
+            continue
+        val = d_values.get(item["id"])
+        if val is True:
+            done += 1
+            if d == target_iso:
+                target_state = "done"
+        elif val is False or (val is None and d_closed):
+            misses += 1
+            if d == target_iso:
+                target_state = "miss"
+        elif d == target_iso:
+            target_state = "open_missing"
+
+    info = {
+        "done": done,
+        "target": target,
+        "rests_left": max(0, allowed_rest - misses),
+    }
+    if target_state == "inactive":
+        result = {"status": "inactive", "score": None}
+    elif target_state == "off":
+        result = {"status": "off", "score": None}
+    elif not item.get("scored", True):
+        result = {"status": "none", "score": None}
+    elif target_state == "done":
+        result = {"status": "green", "score": 1.0}
+    elif target_state == "miss":
+        if misses <= allowed_rest:
+            result = {"status": "rest", "score": None}
+        else:
+            result = {"status": "red", "score": 0.0}
+    else:
+        result = {"status": "none", "score": None}
+    return result, info
+
+
+def weekly_summary(
+    items: list[dict],
+    day: str | date_cls,
+    values: dict | None,
+    *,
+    closed: bool = False,
+    weekend_days: list[str] | set[str] | None = None,
+    day_type: str | None = None,
+    week_context: dict | None = None,
+) -> dict[str, dict]:
+    """Return {item_id: {"done", "target", "rests_left"}} for weekly items."""
+    target_iso = _iso_date(day)
+    out: dict[str, dict] = {}
+    for item in items:
+        if weekly_target_of(item) is None:
+            continue
+        _, info = _score_weekly_item(
+            item,
+            target_iso,
+            values,
+            closed=closed,
+            weekend_days=weekend_days,
+            day_type=day_type,
+            week_context=week_context,
+        )
+        out[item["id"]] = info
+    return out
+
+
 def item_for_day(
     item: dict,
     day: str | date_cls,
@@ -162,6 +314,7 @@ def score_item(
     is_today: bool = False,
     weekend_days: list[str] | set[str] | None = None,
     day_type: str | None = None,
+    week_context: dict | None = None,
 ) -> dict:
     """Score a single item for one day.
 
@@ -172,12 +325,28 @@ def score_item(
       ``inactive``, never counted or red.
     - Day-type / weekend object overrides (rule/target) apply on the effective
       day type for the date.
+    - Weekly-target bool items (v2.3) use the week's misses up to the date:
+      done -> green, miss -> ``rest`` while within the allowed rest days,
+      otherwise red. ``week_context`` supplies the other days of that week as
+      ``{date: {"values", "closed", "day_type"}}``.
     - Open day: a missing/None value is ``none`` (never red) — missing != failed.
     - Closed day: every scored, active item with no value (or an empty /
       unusable value) is ``red`` (missed, score 0).
     - Today (open): checklist items whose computed status would be red or
       yellow become ``pending`` (score null) — they may still be completed today.
     """
+    if weekly_target_of(item) is not None and item.get("type") == "bool":
+        vals = {} if value is None else {item["id"]: value}
+        result, _ = _score_weekly_item(
+            item,
+            _iso_date(day),
+            vals,
+            closed=closed,
+            weekend_days=weekend_days,
+            day_type=day_type,
+            week_context=week_context,
+        )
+        return result
     if not is_active(item, day):
         return {"status": "inactive", "score": None}
     effective_type = effective_day_type(day, weekend_days, day_type)
@@ -302,18 +471,22 @@ def score_day(
     is_today: bool = False,
     weekend_days: list[str] | set[str] | None = None,
     day_type: str | None = None,
+    week_context: dict | None = None,
 ) -> tuple[dict, dict]:
     """Compute per-item scores and the overall score for one day.
 
     Overall = mean of scores of scored items that have a real status
-    (green/yellow/red); ``off``/``inactive``/``none``/``pending`` items are
-    excluded. Fewer than 3 real scores -> no numeric score.
+    (green/yellow/red); ``off``/``inactive``/``none``/``pending``/``rest``
+    items are excluded. Fewer than 3 real scores -> no numeric score.
 
     - Closed day: missing scored active items are red and count in the mean.
     - Today (open): overall status is always ``in_progress``; its score is the
       computed mean when available, else null.
     - Day type (v2.1): explicit or default effective type selects item
       overrides; a weekend explicitly set to ``work`` uses weekday rules.
+    - Weekly targets (v2.3): ``week_context`` supplies the other days of the
+      week (Mon–Sun) so misses before ``day`` count and rest days can be told
+      apart from missed ones.
     """
     values = values if isinstance(values, dict) else {}
     day_iso = _iso_date(day)
@@ -330,6 +503,7 @@ def score_day(
             is_today=is_today,
             weekend_days=weekend_days,
             day_type=day_type,
+            week_context=week_context,
         )
         scores[item["id"]] = result
         if result["status"] in STATUS_SCORES:

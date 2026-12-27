@@ -67,6 +67,7 @@ def test_config(client):
     assert res.status_code == 200
     body = res.json()
     assert body["weekend_days"] == ["sat", "sun"]
+    assert body["show_day_type"] is True
     items = body["items"]
     assert len(items) == 14
     assert [item["id"] for item in items] == [
@@ -120,6 +121,9 @@ def test_get_unlogged_day(client):
     assert body["overall"] == {"status": "none", "score": None}
     assert body["day_type"] == "work"
     assert body["day_type_set"] is False
+    assert body["weekly"] == {
+        "workout": {"done": 0, "target": 4, "rests_left": 3}
+    }
     assert set(body.keys()) == {
         "date",
         "values",
@@ -129,6 +133,7 @@ def test_get_unlogged_day(client):
         "closed",
         "day_type",
         "day_type_set",
+        "weekly",
     }
     assert len(body["scores"]) == 14
     for item_id, entry in body["scores"].items():
@@ -360,7 +365,7 @@ def test_overall_three_value_minimum_via_api(client):
     assert body["values"]["stress"] == 3
 
     # Add a third scored value (red) -> 1 + 1 + 0 => 0.6667 yellow
-    body = client.put(f"/api/day/{DAY}", json={"values": {"workout": False}}).json()
+    body = client.put(f"/api/day/{DAY}", json={"values": {"family_time": "none"}}).json()
     assert body["overall"] == {"status": "yellow", "score": 0.6667}
 
 
@@ -412,9 +417,13 @@ def test_put_closed_only_creates_closed_row(client):
     assert body["values"] == {}
     assert isinstance(body["updated_at"], str) and body["updated_at"]
 
-    # Closed day, all values missing: every active scored item is red.
+    # Closed day, all values missing: every active scored item is red except
+    # weekly-target workout, whose first miss of the week is a rest.
     for item_id in SCORED_ITEM_IDS:
-        assert body["scores"][item_id] == {"status": "red", "score": 0.0}, item_id
+        if item_id == "workout":
+            assert body["scores"][item_id] == {"status": "rest", "score": None}
+        else:
+            assert body["scores"][item_id] == {"status": "red", "score": 0.0}, item_id
     # Unscored items stay none.
     for item_id in ("stress", "energy", "mood", "note"):
         assert body["scores"][item_id] == {"status": "none", "score": None}, item_id
@@ -451,15 +460,16 @@ def test_closed_day_missing_is_red_vs_open_past_none(client):
     assert body["scores"]["water"] == {"status": "red", "score": 0.0}
     assert body["scores"]["sugar"] == {"status": "red", "score": 0.0}
     assert body["scores"]["stress"] == {"status": "none", "score": None}
-    # 10 active scored items: 1 green + 9 reds = 1/10.
-    assert body["overall"] == {"status": "red", "score": 0.1}
+    # 10 active scored items; workout is a rest (excluded): 1 green + 8 reds
+    # over 9 real scores = 0.1111.
+    assert body["overall"] == {"status": "red", "score": 0.1111}
 
     # A values-only PUT on a closed day does not reopen it.
     body = client.put(f"/api/day/{FRIDAY}", json={"values": {"vitamins": True}}).json()
     assert body["closed"] is True
     assert body["scores"]["vitamins"] == {"status": "green", "score": 1.0}
-    # 2 greens + 8 reds = 2/10 = 0.2
-    assert body["overall"] == {"status": "red", "score": 0.2}
+    # workout rests (excluded): 2 greens + 7 reds over 9 real scores = 0.2222
+    assert body["overall"] == {"status": "red", "score": 0.2222}
     assert body["values"] == {"wake": "07:00", "vitamins": True}
 
 
@@ -486,7 +496,7 @@ def test_reopening_restores_open_scoring(client):
     assert closed_body["closed"] is True
     # Partial checklist (1/4) is a real red on a closed past day.
     assert closed_body["scores"]["water"] == {"status": "red", "score": 0.0}
-    assert closed_body["scores"]["workout"] == {"status": "red", "score": 0.0}
+    assert closed_body["scores"]["workout"] == {"status": "rest", "score": None}
 
     body = client.put(f"/api/day/{FRIDAY}", json={"closed": False}).json()
     assert body["closed"] is False
@@ -536,8 +546,9 @@ def test_range_reports_closed_per_day(client):
     assert days[1]["scores"]["work_start"] == {"status": "off", "score": None}
     assert days[2]["scores"]["work_start"] == {"status": "off", "score": None}
     assert days[2]["scores"]["work_end"] == {"status": "off", "score": None}
-    # Friday closed: 10 active scored items, wake green + 9 red = 0.1.
-    assert days[0]["overall"] == {"status": "red", "score": 0.1}
+    # Friday closed: 10 active scored items; workout rests, so wake green +
+    # 8 reds over 9 real scores = 0.1111.
+    assert days[0]["overall"] == {"status": "red", "score": 0.1111}
     assert days[1]["overall"] == {"status": "none", "score": None}
     assert days[2]["overall"] == {"status": "none", "score": None}
 
@@ -575,7 +586,7 @@ def test_today_open_is_in_progress_and_checklist_pending(today_client):
             "values": {
                 "wake": "07:00",  # green
                 "vitamins": True,  # green
-                "workout": False,  # explicit false bool stays red today
+                "workout": False,  # weekly bool: first miss is a rest
                 "water": {"glass_1": True},  # 1/4 -> red -> pending
                 "physio": {"stretch": True, "strengthen": False},  # 1/2 -> yellow -> pending
                 "sugar": {
@@ -592,11 +603,12 @@ def test_today_open_is_in_progress_and_checklist_pending(today_client):
     assert res.status_code == 200
     body = res.json()
     assert body["closed"] is False
-    # Real scores: wake 1, vitamins 1, workout 0, sugar 0, family_time 0 -> 2/5
-    assert body["overall"] == {"status": "in_progress", "score": 0.4}
+    # Real scores: wake 1, vitamins 1, sugar 0, family_time 0 -> 2/4 = 0.5.
+    # workout False is the week's first miss -> rest, excluded.
+    assert body["overall"] == {"status": "in_progress", "score": 0.5}
     assert body["scores"]["wake"] == {"status": "green", "score": 1.0}
     assert body["scores"]["vitamins"] == {"status": "green", "score": 1.0}
-    assert body["scores"]["workout"] == {"status": "red", "score": 0.0}
+    assert body["scores"]["workout"] == {"status": "rest", "score": None}
     assert body["scores"]["sugar"] == {"status": "red", "score": 0.0}
     assert body["scores"]["family_time"] == {"status": "red", "score": 0.0}
     assert body["scores"]["water"] == {"status": "pending", "score": None}
@@ -607,7 +619,7 @@ def test_today_open_is_in_progress_and_checklist_pending(today_client):
     day = client.get(f"/api/range?from={DAY}&to={DAY}").json()["days"][0]
     assert day["logged"] is True
     assert day["closed"] is False
-    assert day["overall"] == {"status": "in_progress", "score": 0.4}
+    assert day["overall"] == {"status": "in_progress", "score": 0.5}
     assert day["scores"]["water"] == {"status": "pending", "score": None}
 
 
@@ -661,7 +673,7 @@ def test_today_in_progress_needs_three_real_scores_for_score(today_client):
     assert body["overall"] == {"status": "in_progress", "score": None}
     assert body["scores"]["water"] == {"status": "pending", "score": None}
 
-    body = client.put(f"/api/day/{DAY}", json={"values": {"workout": False}}).json()
+    body = client.put(f"/api/day/{DAY}", json={"values": {"family_time": "none"}}).json()
     assert body["overall"] == {"status": "in_progress", "score": 0.6667}
 
 
@@ -685,8 +697,8 @@ def test_closed_today_has_normal_scoring_not_in_progress(today_client):
     assert body["overall"]["status"] != "in_progress"
     assert body["scores"]["water"] == {"status": "yellow", "score": 0.5}  # not pending
     assert body["scores"]["wake"] == {"status": "red", "score": 0.0}  # missing -> red
-    # 0.5 / 10 = 0.05
-    assert body["overall"] == {"status": "red", "score": 0.05}
+    # workout rests (excluded): 0.5 / 9 = 0.0556
+    assert body["overall"] == {"status": "red", "score": 0.0556}
 
 
 # --- v1.1: migration from an old DB without the closed column ---------------
@@ -720,8 +732,9 @@ def test_migrates_old_db_without_closed_column(tmp_path, monkeypatch):
         res = c.put(f"/api/day/{FRIDAY}", json={"closed": True})
         assert res.status_code == 200
         assert res.json()["closed"] is True
-        # 10 active scored items: 2 greens + 8 reds = 0.2
-        assert res.json()["overall"] == {"status": "red", "score": 0.2}
+        # 10 active scored items; workout rests (excluded): 2 greens + 7 reds
+        # over 9 real scores = 0.2222.
+        assert res.json()["overall"] == {"status": "red", "score": 0.2222}
         res = c.put(f"/api/day/{FRIDAY}", json={"closed": False})
         assert res.json()["closed"] is False
 
@@ -776,8 +789,9 @@ def test_weekend_off_api_open_and_closed(client):
     assert body["scores"]["work_end"] == {"status": "off", "score": None}
     assert body["scores"]["vitamins"] == {"status": "red", "score": 0.0}
     assert body["scores"]["water"] == {"status": "red", "score": 0.0}
-    # 8 active scored items on Saturday (10 minus 2 off): 1 green + 7 reds = 0.125.
-    assert body["overall"] == {"status": "red", "score": 0.125}
+    # 8 active scored items on Saturday (10 minus 2 off); workout rests:
+    # 1 green + 6 reds over 7 real scores = 0.1429.
+    assert body["overall"] == {"status": "red", "score": 0.1429}
 
 
 def test_weekend_vs_weekday_wake_and_bedtime_api(client):
@@ -864,8 +878,9 @@ def test_range_weekend_and_weekday(client):
     assert sat["scores"]["bedtime"] == {"status": "green", "score": 1.0}
     assert sat["scores"]["vitamins"] == {"status": "red", "score": 0.0}
     assert sat["values"]["work_start"] == "10:00"  # stored even though off
-    # Saturday closed: 8 active scored items; wake 1 + bedtime 1 + 6 red = 0.25.
-    assert sat["overall"] == {"status": "red", "score": 0.25}
+    # Saturday closed: 8 active scored items; workout rests, so wake 1 +
+    # bedtime 1 + 5 reds over 7 real scores = 0.2857.
+    assert sat["overall"] == {"status": "red", "score": 0.2857}
 
     assert sun["logged"] is False and sun["closed"] is False
     assert sun["scores"]["work_start"] == {"status": "off", "score": None}

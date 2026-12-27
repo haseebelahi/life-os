@@ -409,6 +409,23 @@ def test_salt_and_token_are_random(multi_env):
     assert rows[0][2] != rows[1][2]
 
 
+def test_show_day_type_is_per_user_in_multi_mode(multi_env):
+    c = multi_env["client"]
+    sam_cfg = json.loads(multi_env["sam_items"].read_text(encoding="utf-8"))
+    sam_cfg["show_day_type"] = False
+    multi_env["sam_items"].write_text(json.dumps(sam_cfg), encoding="utf-8")
+    a_token = _token_for(c, "alex", "1234")
+    s_token = _token_for(c, "sam", "5678")
+
+    alex_cfg = c.get("/api/config", headers=_auth(a_token))
+    sam_res = c.get("/api/config", headers=_auth(s_token))
+    assert alex_cfg.status_code == 200 and sam_res.status_code == 200
+    # Always present; defaults to true for Alex, false passes through for Sam.
+    assert alex_cfg.json()["show_day_type"] is True
+    assert sam_res.json()["show_day_type"] is False
+    assert "show_day_type" in alex_cfg.json() and "show_day_type" in sam_res.json()
+
+
 # --- data scoping and session deletion ---------------------------------------
 
 

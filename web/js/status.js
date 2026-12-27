@@ -94,7 +94,7 @@ export function isItemActive(item, iso) {
   return true;
 }
 
-const STATUSES = new Set(['green', 'yellow', 'red', 'none', 'inactive', 'pending', 'in_progress', 'off']);
+const STATUSES = new Set(['green', 'yellow', 'red', 'none', 'inactive', 'pending', 'in_progress', 'off', 'rest']);
 
 // ---------- weekends ----------
 
@@ -269,6 +269,8 @@ export function statusWord(status) {
       return 'not active';
     case 'off':
       return 'not expected';
+    case 'rest':
+      return 'Rest day';
     default:
       return 'not logged';
   }

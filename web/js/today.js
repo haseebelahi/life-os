@@ -13,10 +13,13 @@ import {
   isOffline,
   announceSynced,
   userKey,
+  clearLaterWeekDayCaches,
 } from './api.js';
 import { esc, valuesEqual } from './util.js';
 import { todayISO, addDaysISO, weekdayName, formatDayTitle, nowHM } from './dates.js';
 import { ICON } from './icons.js';
+import { invalidateCalendarCaches } from './calendar.js';
+import { resetInsightsCache } from './insights.js';
 import {
   groupBySection,
   isItemActive,
@@ -65,12 +68,27 @@ function boolState(value) {
 function boolStateWord(state) {
   if (state === 'done') return 'done';
   if (state === 'missed') return 'missed';
+  if (state === 'rest') return 'Rest day';
   return 'not logged';
+}
+
+function weeklyInfoFor(item, weekly) {
+  if (!item || item.type !== 'bool' || !weekly) return null;
+  const info = weekly[item.id];
+  if (!info || typeof info !== 'object') return null;
+  return info;
+}
+
+function weeklyHintText(item, weekly) {
+  const info = weeklyInfoFor(item, weekly);
+  if (!info || typeof info.done !== 'number' || typeof info.target !== 'number') return '';
+  return `${info.done} of ${info.target} this week`;
 }
 
 const GLYPH_UNSET = '<svg class="ic switch-glyph glyph-unset" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 12h11"/></svg>';
 const GLYPH_DONE = '<svg class="ic switch-glyph glyph-done" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
 const GLYPH_MISSED = '<svg class="ic switch-glyph glyph-missed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></svg>';
+const GLYPH_REST = '<svg class="ic switch-glyph glyph-rest" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6.5 12h11"/></svg>';
 
 function overrideTarget(override) {
   if (!override) return null;
@@ -94,8 +112,14 @@ function timeHint(item, env) {
   const wTarget = overrideTarget(override);
   if (wTarget) {
     // When the weekend override is in use (default day off, or via the
-    // "weekend" token), say "day-off target"; direct day-type targets say "target".
-    bits.push(`${resolved.source === 'weekend' ? 'day-off target' : 'target'} ${wTarget}`);
+    // "weekend" token), say "day-off target"; direct day-type targets say
+    // "target". People whose config hides the day-type control keep the
+    // original "weekend target" wording.
+    let wording = 'target';
+    if (resolved.source === 'weekend') {
+      wording = env && env.ctx && env.ctx.showDayType === false ? 'weekend target' : 'day-off target';
+    }
+    bits.push(`${wording} ${wTarget}`);
   } else if (item.target && typeof item.target === 'string') {
     bits.push(`target ${item.target}`);
   }
@@ -109,12 +133,17 @@ function scaleHint(item, env) {
   return '';
 }
 
-function labelBlock(item, { forId = '', hint = '' } = {}) {
+function labelBlock(item, { forId = '', hint = '', hintRole = '' } = {}) {
   const cls = 'item-label';
   const labelTag = forId
     ? `<label class="${cls}" for="${esc(forId)}">${esc(item.label)}</label>`
     : `<span class="${cls}">${esc(item.label)}</span>`;
-  return `<span class="item-label-block">${labelTag}${hint ? `<span class="item-hint">${esc(hint)}</span>` : ''}</span>`;
+  const roleAttr = hintRole ? ` data-role="${esc(hintRole)}"` : '';
+  const showHint = Boolean(hint || hintRole);
+  const hintHtml = showHint
+    ? `<span class="item-hint"${roleAttr}${hint ? '' : ' hidden'}>${esc(hint)}</span>`
+    : '';
+  return `<span class="item-label-block">${labelTag}${hintHtml}</span>`;
 }
 
 function buildItem(item, value, env = {}) {
@@ -122,12 +151,17 @@ function buildItem(item, value, env = {}) {
   switch (item.type) {
     case 'bool': {
       // Tri-state: unset (no value) → done (true) → missed (false) → unset.
-      const state = boolState(value);
+      // Weekly-target items whose score is rest show the third state neutrally.
+      const entry = env && env.scores && env.scores[id];
+      const status = entry ? normalizeStatus(entry.status) : 'none';
+      const state = status === 'rest' ? 'rest' : boolState(value);
+      const hint = weeklyHintText(item, env && env.weekly);
+      const hintRole = weeklyInfoFor(item, env && env.weekly) || hint || item.weekly_target != null ? 'weekly-hint' : '';
       return `<div class="item" data-type="bool" data-item="${esc(id)}">
         <div class="item-row">
-          ${labelBlock(item)}
+          ${labelBlock(item, { hint, hintRole })}
           <button type="button" class="switch" data-state="${state}" aria-label="${esc(item.label)}: ${boolStateWord(state)}" data-action="toggle-bool">
-            <span class="switch-track"><span class="switch-knob">${GLYPH_UNSET}${GLYPH_DONE}${GLYPH_MISSED}</span></span>
+            <span class="switch-track"><span class="switch-knob">${GLYPH_UNSET}${GLYPH_DONE}${GLYPH_MISSED}${GLYPH_REST}</span></span>
           </button>
         </div>
       </div>`;
@@ -240,7 +274,7 @@ export function renderToday(root, { date, ctx }) {
   let activeItems = [];
   let expectedItems = [];
   let groups = [];
-  let env = { date, ctx, typeId: defaultDayType };
+  let env = { date, ctx, typeId: defaultDayType, weekly: {}, scores: {} };
 
   const cached = loadDayCache(date);
   const baseDay = cached || {
@@ -266,6 +300,7 @@ export function renderToday(root, { date, ctx }) {
     dayTypeSet: Boolean(baseDay.day_type_set),
     values: { ...(baseDay.values || {}) },
     scores: baseDay.scores || {},
+    weekly: baseDay.weekly && typeof baseDay.weekly === 'object' ? baseDay.weekly : {},
     overall: baseDay.overall || { status: 'none', score: null },
     updatedAt: baseDay.updated_at || null,
     closed: Boolean(baseDay.closed),
@@ -356,14 +391,14 @@ export function renderToday(root, { date, ctx }) {
         <span class="overall-chip" data-role="overall" data-status="${initialOverallStatus}">${overallInner(initialOverallStatus, initialScore)}</span>
         <span class="save-status" data-role="save" data-state="idle" aria-live="polite"><span class="save-dot" aria-hidden="true"></span><span data-role="save-text"></span></span>
       </div>
-      <div class="day-type-row">
+      ${ctx.showDayType ? `<div class="day-type-row">
         <span class="day-type-label">Day type</span>
         <button type="button" class="day-type-btn" data-action="open-type-sheet" aria-haspopup="dialog" aria-label="Day type: ${esc(ctx.dayTypeLabel(s.dayType))}">
           <span class="day-type-mark" data-role="day-type-mark" aria-hidden="true" hidden></span>
           <span class="day-type-value" data-role="day-type-text">${esc(ctx.dayTypeLabel(s.dayType))}</span>
           <span class="day-type-caret" aria-hidden="true">${ICON.chevronDown}</span>
         </button>
-      </div>
+      </div>` : ''}
     </header>
     <div class="sections" data-role="sections"></div>
     <section class="card close-card" data-role="close-card" data-closed="false" aria-label="Close day"></section>
@@ -396,7 +431,7 @@ export function renderToday(root, { date, ctx }) {
 
   function computeLayout() {
     activeItems = ctx.items.filter((it) => isItemActive(it, date));
-    env = { date, ctx, typeId: s.dayType };
+    env = { date, ctx, typeId: s.dayType, weekly: s.weekly, scores: s.scores };
     const offHere = (it) => ctx.isOffForType(it, s.dayType);
     expectedItems = activeItems.filter((it) => !offHere(it));
     groups = groupBySection(activeItems)
@@ -429,6 +464,35 @@ export function renderToday(root, { date, ctx }) {
       typeBtnEl.setAttribute('aria-label', `Day type: ${label}${s.dayTypeSet ? ' (custom)' : ''}. Change day type`);
     }
     if (typeMarkEl) typeMarkEl.hidden = !s.dayTypeSet;
+  }
+
+  const hasWeeklyTargets = ctx.items.some((it) => it.weekly_target != null);
+
+  // v2.3: earlier-day edits can change later days' weekly colours; drop any
+  // cached day/calendar/insights data that could now be stale.
+  function invalidateWeekDependentCaches() {
+    if (!hasWeeklyTargets) return;
+    try { clearLaterWeekDayCaches(s.date); } catch { /* ignore */ }
+    try { invalidateCalendarCaches(); } catch { /* ignore */ }
+    try { resetInsightsCache(); } catch { /* ignore */ }
+  }
+
+  function boolDisplayState(item, value) {
+    const entry = s.scores && s.scores[item.id];
+    if (entry && normalizeStatus(entry.status) === 'rest') return 'rest';
+    return boolState(value);
+  }
+
+  function updateWeeklyHints() {
+    for (const item of activeItems) {
+      const el = itemEls.get(item.id);
+      if (!el) continue;
+      const span = el.querySelector('[data-role="weekly-hint"]');
+      if (!span) continue;
+      const text = weeklyHintText(item, s.weekly);
+      if (span.textContent !== text) span.textContent = text;
+      span.hidden = !text;
+    }
   }
 
   // Rebuild everything derived from the effective day type: off rows, hints,
@@ -489,6 +553,8 @@ export function renderToday(root, { date, ctx }) {
   }
 
   function refreshScores() {
+    env.weekly = s.weekly;
+    env.scores = s.scores;
     if (overallEl) {
       const st = normalizeStatus(s.overall && s.overall.status);
       const score = typeof (s.overall && s.overall.score) === 'number' ? s.overall.score : null;
@@ -501,6 +567,8 @@ export function renderToday(root, { date, ctx }) {
     }
     refreshAllDots();
     refreshAllDone();
+    syncAllControls();
+    updateWeeklyHints();
     refreshCloseCard();
     refreshDayTypeUi();
   }
@@ -541,7 +609,7 @@ export function renderToday(root, { date, ctx }) {
       case 'bool': {
         const btn = el.querySelector('.switch');
         if (!btn) break;
-        const state = boolState(value);
+        const state = boolDisplayState(item, value);
         btn.dataset.state = state;
         btn.setAttribute('aria-label', `${item.label}: ${boolStateWord(state)}`);
         break;
@@ -623,6 +691,7 @@ export function renderToday(root, { date, ctx }) {
   // fields (older servers) fall back to the weekday default.
   function applyDayMeta(res) {
     s.scores = (res && res.scores) || {};
+    if (res && res.weekly && typeof res.weekly === 'object') s.weekly = res.weekly;
     s.overall = (res && res.overall) || { status: 'none', score: null };
     if (res && res.updated_at) s.updatedAt = res.updated_at;
     if (s.pendingClosed !== undefined) s.closed = s.pendingClosed;
@@ -640,12 +709,28 @@ export function renderToday(root, { date, ctx }) {
 
   function buildSheetHtml() {
     // Close-day sheet only concerns scored items expected on this date;
-    // weekend "off" items are never listed as missed.
+    // weekend "off" items are never listed as missed. Weekly-target items
+    // with a rest day available are called out separately as rest days.
     const untouched = expectedItems.filter((it) => it.scored && !isValuePresent(it, s.values[it.id]));
+    const missed = [];
+    const restItems = [];
+    for (const it of untouched) {
+      const info = it.type === 'bool' && s.weekly ? s.weekly[it.id] : null;
+      if (info && typeof info.rests_left === 'number' && info.rests_left >= 1) restItems.push({ it, info });
+      else missed.push(it);
+    }
     const title = `Close ${formatDayTitle(s.date)}?`;
-    const body = untouched.length
-      ? `<p class="sheet-text">These scored items are still untouched. Closing the day will mark them missed:</p>
-        <ul class="sheet-list">${untouched.map((it) => `<li class="sheet-item">${dotHtml('none')}<span>${esc(it.label)}</span></li>`).join('')}</ul>`
+    const blocks = [];
+    if (missed.length) {
+      blocks.push(`<p class="sheet-text">These scored items are still untouched. Closing the day will mark them missed:</p>
+        <ul class="sheet-list">${missed.map((it) => `<li class="sheet-item">${dotHtml('none')}<span>${esc(it.label)}</span></li>`).join('')}</ul>`);
+    }
+    if (restItems.length) {
+      blocks.push(`<p class="sheet-text sheet-rest-text">These weekly items are still untouched and have rest days available. Closing the day will count each as a rest day:</p>
+        <ul class="sheet-list sheet-rest-list">${restItems.map(({ it, info }) => `<li class="sheet-item sheet-item-rest" data-status="rest" aria-label="${esc(it.label)}: Rest day, will count as a rest day">${dotHtml('rest')}<span>${esc(it.label)}</span><span class="sheet-rest-note">will count as a rest day${typeof info.done === 'number' && typeof info.target === 'number' ? ` · ${info.done} of ${info.target}` : ''}</span></li>`).join('')}</ul>`);
+    }
+    const body = blocks.length
+      ? blocks.join('')
       : '<p class="sheet-text">Every scored item has a value. Nothing will be marked missed.</p>';
     return `<div class="sheet-scrim" data-action="dismiss-sheet"></div>
       <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" data-sheet="close">
@@ -709,7 +794,7 @@ export function renderToday(root, { date, ctx }) {
   }
 
   function openTypeSheet(trigger) {
-    if (!sheetEl) return;
+    if (!sheetEl || ctx.showDayType === false) return;
     if (sheetOpen) closeSheet({ restoreFocus: false });
     lastSheetTrigger = trigger || null;
     sheetMode = 'type';
@@ -864,6 +949,7 @@ export function renderToday(root, { date, ctx }) {
     else s.values[itemId] = next;
     s.values = { ...s.values };
     s.pending[itemId] = next;
+    invalidateWeekDependentCaches();
     syncControl(item, s.values[itemId]);
     refreshAllDots();
     refreshAllDone();
@@ -876,6 +962,7 @@ export function renderToday(root, { date, ctx }) {
     if (s.closed === next && s.pendingClosed === undefined) return;
     s.closed = next;
     s.pendingClosed = next;
+    invalidateWeekDependentCaches();
     setStatus(isOffline() ? 'offline' : 'saving');
     refreshCloseCard();
     flushPending();
@@ -886,6 +973,7 @@ export function renderToday(root, { date, ctx }) {
   // target === null (or the date's default type) means "use default" (null on
   // the wire). Never touches values or closed.
   function requestDayType(target) {
+    if (ctx.showDayType === false) return;
     const defaultId = s.dayTypeDefault;
     let chosen = null; // value to send: null = back to default
     if (target !== null && target !== undefined) {
@@ -898,6 +986,7 @@ export function renderToday(root, { date, ctx }) {
     s.dayType = nextType;
     s.dayTypeSet = nextSet;
     s.pendingDayType = chosen;
+    invalidateWeekDependentCaches();
     setStatus(isOffline() ? 'offline' : 'saving');
     rebuildDayTypeUi();
     flushPending();
@@ -1074,10 +1163,12 @@ export function renderToday(root, { date, ctx }) {
     if (ev.type === 'synced' && ev.date === s.date && ev.response) {
       const res = ev.response;
       s.seq += 1;
+      invalidateWeekDependentCaches();
       saveDayCache(s.date, res);
       const prevType = s.dayType;
       const prevSet = s.dayTypeSet;
       s.scores = res.scores || s.scores;
+      if (res.weekly && typeof res.weekly === 'object') s.weekly = res.weekly;
       s.overall = res.overall || s.overall;
       s.updatedAt = res.updated_at || s.updatedAt;
       if (s.pendingClosed === undefined && !s.inFlight) s.closed = Boolean(res.closed);
@@ -1108,6 +1199,7 @@ export function renderToday(root, { date, ctx }) {
     if (!day || day.date !== date) return;
     saveDayCache(date, day);
     s.scores = day.scores || {};
+    if (day.weekly && typeof day.weekly === 'object') s.weekly = day.weekly;
     s.overall = day.overall || { status: 'none', score: null };
     if (day.updated_at) s.updatedAt = day.updated_at;
     const q = getQueued(date);

@@ -249,11 +249,15 @@ def test_physio_checklist_count():
 # --- bool items -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("item_id", ["vitamins", "workout"])
-def test_bool_items(item_id):
-    assert score(item_id, True) == {"status": "green", "score": 1.0}
-    assert score(item_id, False) == {"status": "red", "score": 0.0}
-    assert score(item_id, None) == {"status": "none", "score": None}
+def test_bool_items():
+    # Plain bool item without weekly_target (vitamins): scored exactly as before.
+    assert score("vitamins", True) == {"status": "green", "score": 1.0}
+    assert score("vitamins", False) == {"status": "red", "score": 0.0}
+    assert score("vitamins", None) == {"status": "none", "score": None}
+    # Weekly-target bool (workout, target 4): done -> green; first miss is a rest.
+    assert score("workout", True) == {"status": "green", "score": 1.0}
+    assert score("workout", False) == {"status": "rest", "score": None}
+    assert score("workout", None) == {"status": "none", "score": None}
 
 
 # --- active_from (physio) ---------------------------------------------------
@@ -383,14 +387,14 @@ def test_overall_requires_at_least_three_values():
 
 def test_overall_thresholds():
     # 1 + 0.5 + 0 = 0.5 -> red
-    red_values = {"wake": "07:30", "vitamins": True, "workout": False}
+    red_values = {"wake": "07:30", "vitamins": True, "family_time": "none"}
     assert scoring.score_day(ITEMS, red_values, DAY, weekend_days=WEEKEND_DAYS)[1] == {
         "status": "red",
         "score": 0.5,
     }
 
     # 1 + 1 + 0 = 0.6667 -> yellow (>= 0.55)
-    yellow_values = {"wake": "07:00", "vitamins": True, "workout": False}
+    yellow_values = {"wake": "07:00", "vitamins": True, "family_time": "none"}
     assert scoring.score_day(ITEMS, yellow_values, DAY, weekend_days=WEEKEND_DAYS)[1] == {
         "status": "yellow",
         "score": 0.6667,
@@ -417,7 +421,7 @@ def test_overall_thresholds():
     }
 
     # 0.3333 is below 0.55 -> red
-    boundary_red = {"wake": "07:00", "vitamins": False, "workout": False}
+    boundary_red = {"wake": "07:00", "vitamins": False, "family_time": "none"}
     assert scoring.score_day(ITEMS, boundary_red, DAY, weekend_days=WEEKEND_DAYS)[1] == {
         "status": "red",
         "score": 0.3333,
@@ -472,7 +476,11 @@ SCORED_ITEM_IDS = (
 
 def test_closed_day_missing_scored_items_are_red():
     for item_id in SCORED_ITEM_IDS:
-        assert score_closed(item_id, None) == {"status": "red", "score": 0.0}, item_id
+        if item_id == "workout":
+            # v2.3: first miss in a week is a rest day, never red.
+            assert score_closed(item_id, None) == {"status": "rest", "score": None}
+        else:
+            assert score_closed(item_id, None) == {"status": "red", "score": 0.0}, item_id
     # Unscored items stay none even when closed.
     for item_id in ("stress", "energy", "mood", "note"):
         assert score_closed(item_id, None) == {"status": "none", "score": None}, item_id
@@ -517,10 +525,11 @@ def test_closed_day_overall_counts_missing_as_zero():
     )
     assert scores["wake"] == {"status": "green", "score": 1.0}
     assert scores["vitamins"] == {"status": "red", "score": 0.0}
-    # 10 active scored items on Monday: 1 green + 9 reds = 0.1
-    assert overall == {"status": "red", "score": 0.1}
+    # Monday: 10 active scored items, but workout's first miss is a rest
+    # (excluded): 1 green + 8 reds over 9 real scores = 0.1111.
+    assert overall == {"status": "red", "score": 0.1111}
 
-    # All missing on a closed day -> all red -> 0.0 red (not none, 10 items exist)
+    # All missing on a closed day -> all real misses red -> 0.0 red (not none)
     _, all_missing = scoring.score_day(
         ITEMS, {}, DAY, closed=True, weekend_days=WEEKEND_DAYS
     )
@@ -575,7 +584,8 @@ def test_today_open_checklist_yellow_or_red_becomes_pending():
 
 def test_today_open_non_checklist_explicit_reds_stay_red():
     assert score_today("vitamins", False) == {"status": "red", "score": 0.0}
-    assert score_today("workout", False) == {"status": "red", "score": 0.0}
+    # Weekly bool: an explicit miss on today is a rest while rests remain.
+    assert score_today("workout", False) == {"status": "rest", "score": None}
     assert score_today("wake", "08:30") == {"status": "red", "score": 0.0}
     assert score_today(
         "sugar", {"breakfast": "heavy", "lunch": "heavy", "dinner": "some"}
@@ -598,15 +608,15 @@ def test_today_open_overall_is_in_progress():
     values = {
         "wake": "07:00",  # green
         "vitamins": True,  # green
-        "workout": False,  # red
+        "family_time": "none",  # explicit red
         "water": _water(3),  # yellow -> pending
     }
     scores, overall = scoring.score_day(
         ITEMS, values, DAY, is_today=True, weekend_days=WEEKEND_DAYS
     )
     assert scores["water"] == {"status": "pending", "score": None}
-    assert scores["workout"] == {"status": "red", "score": 0.0}
-    # Mean of wake, vitamins, workout = (1 + 1 + 0) / 3 = 0.6667, in_progress.
+    assert scores["family_time"] == {"status": "red", "score": 0.0}
+    # Mean of wake, vitamins, family_time = (1 + 1 + 0) / 3 = 0.6667, in_progress.
     assert overall == {"status": "in_progress", "score": 0.6667}
 
     # Fewer than 3 real (non-pending) scored values -> in_progress with null score.
@@ -812,8 +822,9 @@ def test_weekend_off_excluded_from_overall_and_never_red():
     assert scores["work_end"] == {"status": "off", "score": None}
     assert scores["wake"] == {"status": "green", "score": 1.0}
     assert scores["vitamins"] == {"status": "red", "score": 0.0}
-    # 8 active scored items on Saturday (10 minus 2 off): 1 green + 7 reds = 0.125.
-    assert overall == {"status": "red", "score": 0.125}
+    # 8 active scored items on Saturday (10 minus 2 off); workout's first miss
+    # is a rest, so 1 green + 6 reds over 7 real scores = 0.1429.
+    assert overall == {"status": "red", "score": 0.1429}
 
     # Logged off values on an open Saturday stay off and are not counted.
     scores2, overall2 = scoring.score_day(

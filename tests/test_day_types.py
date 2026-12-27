@@ -87,6 +87,36 @@ def _bool_item(item_id: str = "x", **extra) -> dict:
 # --- config / defaults -------------------------------------------------------
 
 
+def test_show_day_type_false_does_not_change_scoring(client, tmp_path, monkeypatch):
+    """show_day_type is a display flag only: weekend scoring/targets stay active."""
+    data = json.loads(EXAMPLE_ITEMS.read_text(encoding="utf-8"))
+    data["show_day_type"] = False
+    path = tmp_path / "items-no-daytype.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("LIFEOS_ITEMS", str(path))
+
+    cfg = client.get("/api/config").json()
+    assert cfg["show_day_type"] is False
+
+    saturday = "2030-01-05"
+    res = client.put(
+        f"/api/day/{saturday}",
+        json={"values": {"wake": "08:30", "work_start": "14:00"}},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    # Example weekend wake rule still applies (green <= 08:45); work items stay off.
+    assert body["day_type"] == "off"
+    assert body["scores"]["wake"]["status"] == "green"
+    assert body["scores"]["work_start"]["status"] == "off"
+
+    # PUT day_type is still accepted even though the frontend hides the control.
+    res2 = client.put(f"/api/day/{saturday}", json={"day_type": "work"})
+    assert res2.status_code == 200, res2.text
+    assert res2.json()["day_type"] == "work"
+    assert res2.json()["scores"]["wake"]["status"] == "red"
+
+
 def test_config_includes_day_types_in_order_and_settings(client):
     res = client.get("/api/config")
     assert res.status_code == 200

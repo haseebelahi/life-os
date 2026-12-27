@@ -54,6 +54,13 @@ export function resetCalendarState() {
   selectedKey = readSelection();
 }
 
+// v2.3: an edit on an earlier day in a week can change later days' weekly
+// scores, so drop cached range data; calendars fetch fresh when opened.
+export function invalidateCalendarCaches() {
+  monthCache.clear();
+  stripCache = null;
+}
+
 function cacheMonth(key, map) {
   monthCache.set(key, map);
   if (monthCache.size > MONTH_CACHE_LIMIT) {
@@ -198,17 +205,20 @@ export function renderCalendar(root, { monthKey, ctx }) {
     } else {
       base = `${long}: ${selectedLabel()} — ${statusWord(status)}`;
     }
-    if (typeInfo && typeInfo.explicit) base += `, day type: ${ctx.dayTypeLabel(typeInfo.effective)}`;
+    if (typeInfo && typeInfo.explicit && ctx.showDayType !== false) base += `, day type: ${ctx.dayTypeLabel(typeInfo.effective)}`;
     return base;
   }
 
   function renderLegend() {
     const item = selectedItem();
-    const changed = '<span class="legend-type"><i class="legend-mark" aria-hidden="true"></i>Changed day type</span>';
+    const hideTypes = ctx.showDayType === false;
+    legendEl.classList.toggle('legend-no-types', hideTypes);
+    const changed = hideTypes ? '' : '<span class="legend-type"><i class="legend-mark" aria-hidden="true"></i>Changed day type</span>';
+    const rest = item && item.weekly_target != null ? '<span><i data-status="rest"></i>Rest day</span>' : '';
     if (!item) {
       legendEl.innerHTML = `<span><i data-status="green"></i>80%+</span><span><i data-status="yellow"></i>55–79%</span><span><i data-status="red"></i>Below 55%</span><span><i data-status="pending"></i>In progress</span><span><i data-status="none"></i>Not logged</span>${changed}`;
     } else {
-      legendEl.innerHTML = `<span><i data-status="green"></i>Green</span><span><i data-status="yellow"></i>Yellow</span><span><i data-status="red"></i>Red</span><span><i data-status="pending"></i>Pending</span><span><i data-status="none"></i>Not logged</span>${changed}`;
+      legendEl.innerHTML = `<span><i data-status="green"></i>Green</span><span><i data-status="yellow"></i>Yellow</span><span><i data-status="red"></i>Red</span>${rest}<span><i data-status="pending"></i>Pending</span><span><i data-status="none"></i>Not logged</span>${changed}`;
     }
   }
 
@@ -227,9 +237,10 @@ export function renderCalendar(root, { monthKey, ctx }) {
       const status = statusFor(ctx, day, selectedKey, iso);
       const typeInfo = dayTypeMeta(ctx, day, iso);
       const label = cellLabel(iso, status, day, typeInfo);
-      const mark = typeInfo.changed ? '<span class="cal-mark" aria-hidden="true"></span>' : '';
-      const cls = `cal-cell${iso === today ? ' is-today' : ''}${typeInfo.changed ? ' has-type-mark' : ''}`;
-      const attrs = `data-date="${iso}" data-status="${status}" data-day-type="${esc(typeInfo.effective)}"${typeInfo.changed ? ' data-type-changed="true"' : ''}`;
+      const showMark = ctx.showDayType !== false && typeInfo.changed;
+      const mark = showMark ? '<span class="cal-mark" aria-hidden="true"></span>' : '';
+      const cls = `cal-cell${iso === today ? ' is-today' : ''}${showMark ? ' has-type-mark' : ''}`;
+      const attrs = `data-date="${iso}" data-status="${status}" data-day-type="${esc(typeInfo.effective)}"${showMark ? ' data-type-changed="true"' : ''}`;
       cells.push(`<button type="button" class="${cls}" ${attrs} aria-label="${esc(label)}">${mark}<span class="cal-num">${d}</span></button>`);
     }
     gridEl.innerHTML = cells.join('');

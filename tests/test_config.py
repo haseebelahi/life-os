@@ -71,3 +71,28 @@ def test_invalid_weekend_days_raises(tmp_path):
     )
     with pytest.raises(ValueError):
         config.load_config(path)
+
+
+def test_show_day_type_defaults_true(tmp_path):
+    path = _write(tmp_path / "items.json", "x")
+    assert config.load_config(path)["show_day_type"] is True
+
+
+def test_show_day_type_false_passes_through(tmp_path):
+    path = _write(tmp_path / "items.json", "x")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["show_day_type"] = False
+    path.write_text(json.dumps(data), encoding="utf-8")
+    cfg = config.load_config(path)
+    assert cfg["show_day_type"] is False
+    assert cfg["weekend_days"] == ["sat", "sun"]
+
+
+@pytest.mark.parametrize("bad", ["false", "true", 0, 1, None, [], {}])
+def test_show_day_type_non_boolean_raises(tmp_path, bad):
+    path = _write(tmp_path / "bad.json", "x")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["show_day_type"] = bad
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="show_day_type"):
+        config.load_config(path)

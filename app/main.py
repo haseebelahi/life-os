@@ -130,6 +130,20 @@ def _public_user(user: dict[str, Any]) -> dict[str, str]:
     return {"id": user["id"], "name": user["name"]}
 
 
+def _week_context(
+    week_rows: dict[str, tuple[dict[str, Any], str, bool, str | None]],
+    day_iso: str,
+) -> dict[str, dict[str, Any]]:
+    """Build scoring week context for the Mon–Sun week containing ``day_iso``."""
+    ctx: dict[str, dict[str, Any]] = {}
+    for d in scoring.week_dates(day_iso):
+        row = week_rows.get(d)
+        if row is not None:
+            values, _updated_at, closed, stored_type = row
+            ctx[d] = {"values": values, "closed": closed, "day_type": stored_type}
+    return ctx
+
+
 def day_response(
     day: str,
     items: list[dict],
@@ -138,6 +152,7 @@ def day_response(
     closed: bool,
     weekend_days: list[str],
     stored_day_type: str | None = None,
+    week_context: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     effective_type = scoring.effective_day_type(day, weekend_days, stored_day_type)
     scores, overall = scoring.score_day(
@@ -148,6 +163,16 @@ def day_response(
         is_today=(day == current_today()),
         weekend_days=weekend_days,
         day_type=stored_day_type,
+        week_context=week_context,
+    )
+    weekly = scoring.weekly_summary(
+        items,
+        day,
+        values,
+        closed=closed,
+        weekend_days=weekend_days,
+        day_type=stored_day_type,
+        week_context=week_context,
     )
     return {
         "date": day,
@@ -158,6 +183,7 @@ def day_response(
         "closed": closed,
         "day_type": effective_type,
         "day_type_set": stored_day_type is not None,
+        "weekly": weekly,
     }
 
 
@@ -247,6 +273,8 @@ def get_day(day: str, ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, 
     parse_date(day)
     cfg = _effective_config(ctx)
     values, updated_at, closed, stored_day_type = db.get_day(day, user_id=ctx["user_id"])
+    monday, sunday = scoring.week_bounds(day)
+    week_rows = db.get_days(monday, sunday, user_id=ctx["user_id"])
     return day_response(
         day,
         cfg["items"],
@@ -255,6 +283,7 @@ def get_day(day: str, ctx: dict[str, Any] = Depends(require_auth)) -> dict[str, 
         closed,
         cfg["weekend_days"],
         stored_day_type,
+        _week_context(week_rows, day),
     )
 
 
@@ -319,6 +348,8 @@ def put_day(
         day_type=stored_day_type,
         user_id=ctx["user_id"],
     )
+    monday, sunday = scoring.week_bounds(day)
+    week_rows = db.get_days(monday, sunday, user_id=ctx["user_id"])
     return day_response(
         day,
         items,
@@ -327,6 +358,7 @@ def put_day(
         merged_closed,
         cfg["weekend_days"],
         merged_day_type,
+        _week_context(week_rows, day),
     )
 
 
@@ -351,7 +383,10 @@ def get_range(
     items = cfg["items"]
     weekend_days = cfg["weekend_days"]
     today = current_today()
-    stored = db.get_days(start.isoformat(), end.isoformat(), user_id=ctx["user_id"])
+    # Weekly-target scoring needs earlier days of the first partial week too, so
+    # load rows from the Monday of the starting week.
+    extended_start = start - timedelta(days=start.weekday())
+    stored = db.get_days(extended_start.isoformat(), end.isoformat(), user_id=ctx["user_id"])
 
     days: list[dict[str, Any]] = []
     current = start
@@ -366,6 +401,7 @@ def get_range(
         else:
             values, closed, stored_day_type, logged = {}, False, None, False
         effective_type = scoring.effective_day_type(iso, weekend_days, stored_day_type)
+        week_context = _week_context(stored, iso)
         scores, overall = scoring.score_day(
             items,
             values,
@@ -374,6 +410,7 @@ def get_range(
             is_today=(iso == today),
             weekend_days=weekend_days,
             day_type=stored_day_type,
+            week_context=week_context,
         )
         days.append(
             {

@@ -225,7 +225,11 @@ def _generate_scale(rng: random.Random, eff: dict, late: bool, weekend: bool) ->
 
 
 def make_day_values(
-    rng: random.Random, day: date, cfg: dict, day_type: str | None = None
+    rng: random.Random,
+    day: date,
+    cfg: dict,
+    day_type: str | None = None,
+    weekly_plan: dict[str, set[str]] | None = None,
 ) -> dict:
     """Generate one realistic day's values for the active config + day type."""
     items = cfg["items"]
@@ -295,7 +299,12 @@ def make_day_values(
         if item_type == "time":
             values[item_id] = _generate_time(rng, eff, late, weekend)
         elif item_type == "bool":
-            values[item_id] = rng.random() < _bool_probability(eff, late, weekend)
+            if scoring.weekly_target_of(item) is not None and weekly_plan is not None:
+                # Weekly-target bools follow the per-week plan (done days vs
+                # explicit rest/miss days) rather than daily coin flips.
+                values[item_id] = iso in weekly_plan.get(item_id, set())
+            else:
+                values[item_id] = rng.random() < _bool_probability(eff, late, weekend)
         elif item_type == "checklist":
             p = _option_probability(eff, late, weekend)
             options = eff.get("options") or []
@@ -374,13 +383,89 @@ def _pick_explicit_day_types(start: date, end: date) -> dict[date, str]:
     return chosen
 
 
+def _plan_weekly_target_values(
+    rng: random.Random,
+    cfg: dict,
+    start: date,
+    end: date,
+    explicit_types: dict[date, str],
+    skip_dates: set[date],
+) -> dict[str, set[str]]:
+    """Pick which dates each weekly-target bool item is done.
+
+    Full/partial weeks in the seeded range aim for the item's weekly target
+    most weeks (leaving the remaining days as explicit rest/miss days), with
+    an occasional week one short so missed weeks show up too. Off/inactive
+    days and days not logged never consume a done slot.
+    """
+    weekly_items = [
+        it
+        for it in cfg["items"]
+        if it.get("type") == "bool" and scoring.weekly_target_of(it) is not None
+    ]
+    if not weekly_items:
+        return {}
+
+    weekend_days = cfg["weekend_days"]
+    candidates = [
+        start + timedelta(days=i)
+        for i in range(max(0, (end - start).days))
+        if start + timedelta(days=i) not in skip_dates
+    ]
+    weeks: dict[str, list[date]] = {}
+    for day in candidates:
+        monday, _ = scoring.week_bounds(day.isoformat())
+        weeks.setdefault(monday, []).append(day)
+
+    plan: dict[str, set[str]] = {it["id"]: set() for it in weekly_items}
+    for item in weekly_items:
+        target = scoring.weekly_target_of(item)
+        item_id = item["id"]
+        for monday in sorted(weeks):
+            eligible = [
+                day
+                for day in weeks[monday]
+                if scoring.is_active(item, day.isoformat())
+                and not scoring.is_off(
+                    item,
+                    day.isoformat(),
+                    weekend_days,
+                    explicit_types.get(day),
+                )
+            ]
+            if not eligible:
+                continue
+            desired = target
+            if len(eligible) >= target and rng.random() < 0.15:
+                desired = target - 1  # occasional week one short -> a red miss
+            desired = min(desired, len(eligible))
+            for day in rng.sample(eligible, desired):
+                plan[item_id].add(day.isoformat())
+    return plan
+
+
 def seed_user(user_id: str, cfg: dict, days: int, end: date, seed_value: int) -> dict[str, int]:
     """Replace one user's days in the demo DB using that user's items config."""
     db.clear_days(user_id)
     rng = random.Random(seed_value)
+    skip_rng = random.Random(seed_value + 2000)
     closed_rng = random.Random(seed_value + 1000)
     start = end - timedelta(days=days - 1)
     explicit_types = _pick_explicit_day_types(start, end)
+    skip_dates = {
+        start + timedelta(days=i)
+        for i in range(max(0, (end - start).days))
+        if explicit_types.get(start + timedelta(days=i)) is None
+        and skip_rng.random() < 0.10
+    }
+    weekly_plan = _plan_weekly_target_values(
+        random.Random(seed_value + 3000),
+        cfg,
+        start,
+        end,
+        explicit_types,
+        skip_dates,
+    )
     stats = {"logged": 0, "skipped": 0, "closed": 0, "open_past": 0}
 
     current = start
@@ -394,12 +479,17 @@ def seed_user(user_id: str, cfg: dict, days: int, end: date, seed_value: int) ->
             )
             stats["logged"] += 1
         else:
-            skip_roll = rng.random() < 0.10
-            if skip_roll and explicit_type is None:
+            if current in skip_dates:
                 # ~10% not logged (days with an explicit type are always logged).
                 stats["skipped"] += 1
             else:
-                values = make_day_values(rng, current, cfg, day_type=explicit_type)
+                values = make_day_values(
+                    rng,
+                    current,
+                    cfg,
+                    day_type=explicit_type,
+                    weekly_plan=weekly_plan or None,
+                )
                 # ~85% of logged past days are closed (night check-in); the rest stay open.
                 closed = closed_rng.random() < 0.85
                 if explicit_type is not None:

@@ -159,7 +159,8 @@
         "kind": "bool",
         "true": "green",
         "false": "red"
-      }
+      },
+      "weekly_target": 4
     },
     {
       "id": "family_time",

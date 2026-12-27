@@ -24,6 +24,7 @@ ITEMS_PATH = PROJECT_ROOT / "config" / "items.json"
 EXAMPLE_ITEMS_PATH = PROJECT_ROOT / "config" / "items.example.json"
 USERS_PATH = PROJECT_ROOT / "config" / "users.json"
 DEFAULT_WEEKEND_DAYS = ["sat", "sun"]
+DEFAULT_SHOW_DAY_TYPE = True
 WEEKDAY_CODES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 USER_ID_RE = re.compile(r"^[a-z0-9_-]+$")
 
@@ -81,6 +82,23 @@ def _validate_item_overrides(item: dict, source: Path) -> None:
                 )
 
 
+def _validate_weekly_target(item: dict, source: Path) -> None:
+    """Validate optional v2.3 weekly_target on bool items."""
+    if not isinstance(item, dict) or "weekly_target" not in item:
+        return
+    item_id = item.get("id", "<unknown>")
+    target = item.get("weekly_target")
+    if item.get("type") != "bool":
+        raise ValueError(
+            f"{source}: item {item_id!r}: weekly_target is only allowed on bool items"
+        )
+    if isinstance(target, bool) or not isinstance(target, int) or not 1 <= target <= 6:
+        raise ValueError(
+            f"{source}: item {item_id!r}: weekly_target must be an integer from 1 to 6 "
+            f"(got {target!r})"
+        )
+
+
 def resolve_config_path(path: str | Path | None = None) -> Path:
     if path is not None:
         return Path(path)
@@ -93,7 +111,9 @@ def resolve_config_path(path: str | Path | None = None) -> Path:
 
 
 def load_config(path: str | Path | None = None) -> dict:
-    """Return {"items": [...], "weekend_days": [...]} from the active config.
+    """Return the active config:
+
+    ``{"items": [...], "weekend_days": [...], "day_types": [...], "show_day_type": bool}``.
 
     The file is re-read on every call so threshold edits take effect
     immediately (scores are always computed on read anyway).
@@ -104,13 +124,16 @@ def load_config(path: str | Path | None = None) -> dict:
     if isinstance(data, dict):
         items = data["items"]
         weekend_days = data.get("weekend_days", DEFAULT_WEEKEND_DAYS)
+        show_day_type = data.get("show_day_type", DEFAULT_SHOW_DAY_TYPE)
     else:
         items = data
         weekend_days = DEFAULT_WEEKEND_DAYS
+        show_day_type = DEFAULT_SHOW_DAY_TYPE
     if not isinstance(items, list):
         raise ValueError(f"{source}: expected a list of items")
     for item in items:
         _validate_item_overrides(item, source)
+        _validate_weekly_target(item, source)
     if not isinstance(weekend_days, list) or not all(
         isinstance(day, str) and day in WEEKDAY_CODES for day in weekend_days
     ):
@@ -118,10 +141,13 @@ def load_config(path: str | Path | None = None) -> dict:
             f"{source}: weekend_days must be a list of weekday codes "
             f"({', '.join(WEEKDAY_CODES)})"
         )
+    if not isinstance(show_day_type, bool):
+        raise ValueError(f"{source}: show_day_type must be a boolean")
     return {
         "items": items,
         "weekend_days": list(weekend_days),
         "day_types": [dict(day_type) for day_type in DAY_TYPES],
+        "show_day_type": show_day_type,
     }
 
 

@@ -133,7 +133,7 @@ function storageKeys() {
 export function saveConfigCache(config) {
   const key = userKey('config.v1');
   if (key && config && Array.isArray(config.items)) {
-    writeJSON(key, { items: config.items, weekend_days: config.weekend_days, day_types: config.day_types });
+    writeJSON(key, { items: config.items, weekend_days: config.weekend_days, day_types: config.day_types, show_day_type: config.show_day_type });
   }
 }
 
@@ -156,6 +156,43 @@ export function loadDayCache(date) {
   if (!key) return null;
   const day = readJSON(key, null);
   return day && day.date === date ? day : null;
+}
+
+// v2.3: after an earlier day in a week changes, drop cached day results for
+// later days of the same Monday–Sunday week so stale rest/red/green colours are
+// never shown. Also purge any matching service-worker API cache entries.
+export function clearLaterWeekDayCaches(date) {
+  if (!date) return;
+  const [y, m, d] = String(date).split('-').map(Number);
+  if (!y || !m || !d) return;
+  const base = Date.UTC(y, m - 1, d);
+  const dow = (new Date(base).getUTCDay() + 6) % 7; // Monday = 0
+  const laterDates = [];
+  for (let offset = dow + 1; offset < 7; offset += 1) {
+    const dt = new Date(base + offset * 86400000);
+    const iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+    laterDates.push(iso);
+    const key = userKey(`daycache.v1.${iso}`);
+    if (key) {
+      try { localStorage.removeItem(key); } catch { /* ignore */ }
+    }
+  }
+  if (!laterDates.length) return;
+  try {
+    if (typeof caches !== 'undefined' && caches && typeof caches.open === 'function') {
+      caches.open('lifeos-api-v1').then(async (cache) => {
+        const requests = await cache.keys();
+        await Promise.all(requests.map(async (req) => {
+          try {
+            const url = new URL(req.url);
+            if (url.pathname === '/api/range') return cache.delete(req);
+            if (laterDates.some((iso) => url.pathname === `/api/day/${iso}`)) return cache.delete(req);
+          } catch { /* ignore */ }
+          return undefined;
+        }));
+      }).catch(() => {});
+    }
+  } catch { /* ignore */ }
 }
 
 // Clear a user's cached server data (config + day caches). The offline queue

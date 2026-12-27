@@ -284,7 +284,8 @@ textarea:focus-visible,
 }
 
 .dot[data-state="pending"],
-.dot[data-state="in_progress"] {
+.dot[data-state="in_progress"],
+.dot[data-state="rest"] {
   background: var(--pending);
 }
 
@@ -876,6 +877,22 @@ textarea:focus-visible,
   color: #ffffff;
 }
 
+/* rest (weekly target miss with rest days left): neutral blue-grey, never red */
+.switch[data-state="rest"] .switch-track {
+  background: color-mix(in srgb, var(--pending) 22%, var(--surface-3));
+  border-color: color-mix(in srgb, var(--pending) 62%, var(--border-strong));
+}
+
+.switch[data-state="rest"] .switch-knob {
+  transform: translateX(22px);
+  background: var(--pending);
+}
+
+.switch[data-state="rest"] .glyph-rest {
+  display: block;
+  color: #ffffff;
+}
+
 /* time */
 
 .time-controls {
@@ -1421,6 +1438,26 @@ body.sheet-open {
   height: 8px;
 }
 
+/* v2.3 weekly-target rest days in the close-day sheet */
+.sheet-rest-text {
+  margin-top: 14px;
+}
+
+.sheet-item[data-status="rest"] {
+  background: color-mix(in srgb, var(--pending) 10%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--pending) 35%, var(--border));
+}
+
+.sheet-rest-note {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.sheet-rest-note::first-letter {
+  text-transform: uppercase;
+}
+
 .sheet-note {
   margin-top: 14px;
   font-size: 12px;
@@ -1624,7 +1661,8 @@ button.cal-cell:active {
 }
 
 .cal-cell[data-status="pending"],
-.cal-cell[data-status="in_progress"] {
+.cal-cell[data-status="in_progress"],
+.cal-cell[data-status="rest"] {
   background: var(--pending);
   color: var(--on-pending);
 }
@@ -1693,7 +1731,8 @@ button.cal-cell:active {
   background: var(--red);
 }
 
-.legend i[data-status="pending"] {
+.legend i[data-status="pending"],
+.legend i[data-status="rest"] {
   background: var(--pending);
 }
 
@@ -1827,7 +1866,8 @@ button.hcell:hover {
   background: var(--red);
 }
 
-.hcell[data-status="pending"] {
+.hcell[data-status="pending"],
+.hcell[data-status="rest"] {
   background: var(--pending);
 }
 
@@ -2829,5 +2869,14 @@ body.auth-locked .main {
     grid-template-columns: repeat(3, max-content);
     justify-content: center;
     gap: 6px 14px;
+  }
+}
+
+/* v2.2: when a person's config hides day types, 5-entry legends stay one row */
+@media (max-width: 599px) {
+  .legend.legend-no-types {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 8px;
   }
 }

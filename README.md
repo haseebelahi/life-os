@@ -12,6 +12,7 @@ Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML
 - **In progress today** — for today's open day the overall chip shows `In progress`; checklists that are not complete yet show a neutral `pending` status instead of red, while explicit misses (a false bool, a late time, too many points) still count.
 - **Weekends** — `weekend_days` marks selected weekdays as weekend. Items can be switched off (`"weekend": "off"`) or given overridden rules/targets, and off items are shown in a muted "Not expected today" row rather than scored.
 - **Day types** — each day can override its type: `work` (Working day), `first_half_off` (First half off), `second_half_off` (Second half off) or `off` (Day off). Half days, days off and working weekends are scored against matching targets, configurable per item via `day_types` overrides.
+- **Weekly targets** — a `bool` item can set `"weekly_target": N` (e.g. workout 4 times a week). Weeks run Monday–Sunday; the first `7 − N` misses are neutral `rest` days (never red and excluded from the overall score) and any later miss is red. Today shows progress such as "2 of 4 this week", and the Close-day sheet warns when untouched weekly items will count as rest days.
 - **Temporary items** — `active_from` / `active_to` limit an item to a date range.
 - **Calendar** — month heatmap of the overall score, item selector (`Overall` plus each scored item), and a compact habit strip for recent history.
 - **Insights** — last 7 / 30 days, per-item completion percentage over days with a real score, logged-days count, and a small inline-SVG trend chart for scale items (stress / energy / mood when present in your config).
@@ -137,14 +138,21 @@ In single-user mode the active items config is resolved in this order:
 
 In multi-user mode each person's items file is specified in `users.json` and resolved relative to that file instead (see [Multi-user mode](#multi-user-mode)).
 
-The file is a JSON object with two top-level keys:
+The file is a JSON object with two required top-level keys and one optional flag:
 
 ```json
 {
   "weekend_days": ["sat", "sun"],
+  "show_day_type": true,
   "items": [ /* item definitions in display order */ ]
 }
 ```
+
+| Top-level key | Description |
+|---|---|
+| `items` | List of item definitions in display order. |
+| `weekend_days` | List of weekday codes (`mon` … `sun`) that default to a day off. |
+| `show_day_type` | Optional boolean, default `true`. Set `false` for someone who does not work (or otherwise doesn't need the per-day day-type picker): the web app then hides the "Day type" control on Today, the calendar's changed-day-type markers/legend wording and day-type wording in labels for that person's config. It is purely a display flag — scoring is unchanged (weekend defaults and `weekend` overrides still apply, and `PUT /api/day/{date}` still accepts `day_type`). Must be a JSON boolean if present. Each person's items file in multi-user mode can set it independently. |
 
 ### Item fields
 
@@ -163,6 +171,7 @@ The file is a JSON object with two top-level keys:
 | `scored` | Boolean, default `true`. Set `false` to track a value (for example a scale or note) without including it in scores or the overall score. |
 | `weekend` | Optional legacy day-off override: either `"off"` (not expected on a day off; never scored or red, though a value may still be logged and stored) or an object of overrides shallow-merged over the item, e.g. `{"target": "08:30", "rule": {...}}`. Applied when the effective day type is `off` (unless `day_types.off` is set) and reused by `"weekend"` day-type overrides. |
 | `day_types` | Optional map of day type id → override. Override is an object shallow-merged over the item (same as `weekend`), `"off"` (not expected → status `off`), or `"weekend"` (reuse this item's `weekend` value; no-op if it has none). Unknown type ids or override strings fail clearly at config load. |
+| `weekly_target` | Optional integer `1`–`6` on `bool` items only (anything else — wrong type, out of range, or on a non-bool item — fails at config load). The item is expected to be done that many times in a Monday–Sunday week; see [Weekly targets](#weekly-targets). |
 
 The weekend rule is evaluated against the **logged date**: if `bedtime` is logged on a Saturday or Sunday, its day-off override applies (covering Friday and Saturday nights).
 
@@ -181,6 +190,18 @@ Fixed type ids (built into the backend, same for all users; `GET /api/config` re
 - **Lookup** for effective type `T`: `item.day_types[T]` if present; else if `T == "off"`, legacy `item.weekend` if present; else the plain item. This means existing configs with only `weekend` keep working unchanged.
 - **Storage/API:** `days.day_type` (nullable; null = default; migrated with `ALTER TABLE`). `PUT /api/day/{date}` accepts `"day_type": "<id>" | null` alone or alongside `values`/`closed`; null resets to default. Unknown ids return `400`. Changing the type never alters stored values or the closed flag; scores are recomputed on read immediately, including on closed and past days.
 - Day and range responses include `day_type` (effective) and `day_type_set` (whether an explicit type is stored). A row with only a `day_type` (no values, not closed) counts as **not logged**, but is kept — clearing the last value or reopening the day does not delete a row whose type is set.
+
+### Weekly targets
+
+A `bool` item with `"weekly_target": N` is tracked across the Monday–Sunday week containing the scored date:
+
+- **Allowed rest days per week** = `7 − N` (for `weekly_target: 4`, up to 3 misses are rests).
+- A **miss** is a stored `false`, or an untouched (missing/empty) item on a **closed** day. Open untouched days are neither done nor missed (missing ≠ failed). Days outside the item's `active_from`/`active_to` range or where the item is `off` for that day type are ignored entirely.
+- Scoring a date depends only on that week's days **up to and including that date**, in date order: done → `green` (1.0); a miss → `rest` (score `null`) while the number of misses up to that date is ≤ the allowed rest days, otherwise `red` (0.0). So the 4th miss of a 4-target week is red (and every later miss too), while done is always green even after earlier red misses.
+- `rest` is excluded from the overall mean and completion percentages (like `pending`/`off`/`inactive`). Weeks start on Monday: Sunday → Monday and New Year boundaries reset the miss count. Ranges score each day using the week's earlier days even when the range starts midweek.
+- Items **without** `weekly_target` are scored exactly as before, including a `false` bool being red immediately.
+- **API:** `GET`/`PUT /api/day/{date}` includes `"weekly": { item_id: {"done", "target", "rests_left"} }` summarising that week up to and including the date (`{}` when the config has no weekly-target items). `rests_left = max(0, allowed_rest − misses)`.
+- **Frontend:** the item hint shows progress (e.g. "2 of 4 this week"); `rest` uses the neutral blue-grey `pending` colour and the accessible label "Rest day" (never red). The bool control's third state shows as a rest when its status is `rest`. The Close-day sheet separates untouched weekly items with `rests_left ≥ 1` from missed items and says they will count as a rest day. When an earlier day in a week changes, cached later-day colours for that week are invalidated.
 
 ### Value shapes
 
@@ -208,10 +229,10 @@ Fixed type ids (built into the backend, same for all users; `GET /api/config` re
 
 ### Scoring rules
 
-- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on that date / day type), and `pending` (today-open incomplete checklist; score `null`).
+- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on that date / day type), `rest` (a weekly-target miss within the week's allowed rest days; score `null`), and `pending` (today-open incomplete checklist; score `null`).
 - **Missing is not failed**: on an open day an item with no value is `none`, never red. A day with no entry is unlogged.
-- **Overall** = mean of real item scores (`green`/`yellow`/`red`) of scored, active, non-off items. `>= 0.8` green, `>= 0.55` yellow, else red. With fewer than 3 real scores there is no numeric overall score (`score: null`).
-- **Closed day**: every scored, active item with no value becomes `red` (missed). Off and inactive items stay `off` / `inactive` and are excluded.
+- **Overall** = mean of real item scores (`green`/`yellow`/`red`) of scored, active, non-off items. `>= 0.8` green, `>= 0.55` yellow, else red. With fewer than 3 real scores there is no numeric overall score (`score: null`). `rest`, `pending`, `off`, `inactive` and `none` are excluded.
+- **Closed day**: every scored, active item with no value becomes a miss (`red`, except a weekly-target item whose miss is still within its allowed rest days → `rest`). Off and inactive items stay `off` / `inactive` and are excluded.
 - **Today (open)**: overall status is `in_progress` (with the computed score when it exists). Checklist items whose computed status would be red or yellow become `pending` with score `null` and are excluded from the overall mean; explicit values of other types keep their real status.
 - **Weekend off items** are never counted, never pending and never red, even on a closed day.
 - **Reopen** (`closed: false`) restores open-day scoring but keeps stored values.
@@ -237,12 +258,12 @@ All responses are JSON. Dates are `YYYY-MM-DD`; invalid dates and unknown item i
 | `POST /api/session` | Multi mode, public. Body `{"user_id", "pin"}` (4-digit string). First call for a user with no PIN sets it; otherwise verifies it. Returns `{"token", "user": {"id", "name"}}`. `400` bad format, `401` wrong PIN, `404` unknown user, `423` locked with `retry_after_seconds`. |
 | `GET /api/session` | Bearer: current `{"user": {"id", "name"}}`. |
 | `DELETE /api/session` | Bearer: removes the current session token (switch user) → `{"ok": true}`. |
-| `GET /api/config` | `{"items": [...], "weekend_days": [...], "day_types": [{"id", "label"}]}` — all item definitions, weekend codes and fixed day types in order (the signed-in user's items file in multi mode). |
-| `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed", "day_type", "day_type_set"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`; `day_type` is the effective type and `day_type_set` is whether an explicit type is stored. |
+| `GET /api/config` | `{"items": [...], "weekend_days": [...], "day_types": [{"id", "label"}], "show_day_type": true}` — all item definitions, weekend codes, fixed day types in order, and the per-config `show_day_type` display flag (`true` when absent). Uses the signed-in user's items file in multi mode. |
+| `GET /api/day/{date}` | `{"date", "values", "scores", "overall", "updated_at", "closed", "day_type", "day_type_set", "weekly"}`. Unlogged day: `values: {}`, scores `none`, `updated_at: null`, `closed: false`; `day_type` is the effective type and `day_type_set` is whether an explicit type is stored; `weekly` maps each weekly-target item to `{"done", "target", "rests_left"}` for that week up to and including `date` (`{}` if none). |
 | `PUT /api/day/{date}` | Body `{"values": {...}}`, `{"closed": true | false}` and/or `{"day_type": "<id>" | null}`. `values` merges per item (keys overwrite; `null` deletes a key). Closing a day with no row creates it; closing does not require values. `day_type: null` resets to the date default; changing it never alters `values`/`closed` and rescores immediately. Returns the same shape as GET. |
-| `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "day_type", "day_type_set", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. A row with only an explicit `day_type` reports `logged: false` but keeps `day_type_set: true`. |
+| `GET /api/range?from=YYYY-MM-DD&to=YYYY-MM-DD` | `{"days": [{"date", "logged", "closed", "day_type", "day_type_set", "overall", "scores", "values"}, ...]}` — one entry per date inclusive, maximum 400 days. A row with only an explicit `day_type` reports `logged: false` but keeps `day_type_set: true`. Each day's item scores include weekly-target scoring using that week's earlier stored days, even when `from` starts midweek. |
 
-Scores are computed on read from the stored values, current config and date context (closed / today / effective day type), so no re-scoring is needed after a threshold or day-type change.
+Scores are computed on read from the stored values, current config and date context (closed / today / effective day type / weekly-target days earlier in the same Monday–Sunday week), so no re-scoring is needed after a threshold, day-type or weekly-target change.
 
 ## Deployment notes
 
