@@ -26,6 +26,8 @@ import {
   isValuePresent,
   normalizeStatus,
   pctText,
+  dayOffLabel,
+  isDayOffOn,
 } from './status.js';
 
 function readCollapsed() {
@@ -187,13 +189,26 @@ function buildItem(item, value, env = {}) {
       const obj = value && typeof value === 'object' ? value : {};
       const opts = item.options || [];
       const count = opts.filter((o) => obj[o.id] === true).length;
-      return `<div class="item item-stack" data-type="checklist" data-item="${esc(id)}">
+      const offLabel = dayOffLabel(item);
+      const dayOff = offLabel ? isDayOffOn(item, value) : false;
+      const countText = `${count}/${opts.length}`;
+      const metaHtml = `<span class="item-meta${dayOff ? ' is-hidden' : ''}" data-role="meta"${dayOff ? ' aria-hidden="true"' : ''}>${esc(countText)}</span>`;
+      const headTools = offLabel
+        ? `<span class="item-head-tools">
+            ${metaHtml}
+            <button type="button" class="day-off-toggle" data-action="toggle-day-off" data-role="day-off-toggle" aria-pressed="${dayOff}" aria-label="${esc(item.label)}: ${esc(offLabel)}">
+              <span class="day-off-icon" aria-hidden="true"><span class="day-off-dot"></span>${ICON.check}</span>
+              <span class="day-off-label">${esc(offLabel)}</span>
+            </button>
+          </span>`
+        : `<span class="item-meta" data-role="meta">${esc(countText)}</span>`;
+      return `<div class="item item-stack${dayOff ? ' is-day-off' : ''}" data-type="checklist" data-item="${esc(id)}">
         <div class="item-row item-row-head">
           ${labelBlock(item)}
-          <span class="item-meta" data-role="meta">${count}/${opts.length}</span>
+          ${headTools}
         </div>
-        <div class="chips" role="group" aria-label="${esc(item.label)}">
-          ${opts.map((o) => `<button type="button" class="chip" data-action="toggle-chip" data-option="${esc(o.id)}" aria-pressed="${obj[o.id] === true}">${esc(o.label)}</button>`).join('')}
+        <div class="chips${dayOff ? ' is-disabled' : ''}" role="group" aria-label="${esc(item.label)}">
+          ${opts.map((o) => `<button type="button" class="chip" data-action="toggle-chip" data-option="${esc(o.id)}" aria-pressed="${obj[o.id] === true}"${dayOff ? ' disabled' : ''}>${esc(o.label)}</button>`).join('')}
         </div>
       </div>`;
     }
@@ -333,7 +348,9 @@ export function renderToday(root, { date, ctx }) {
 
   const dotFor = (item) => {
     if (item.scored) {
+      if (isDayOffOn(item, s.values[item.id])) return 'rest';
       const st = normalizeStatus(s.scores && s.scores[item.id] && s.scores[item.id].status);
+      if (dayOffLabel(item) && st === 'rest') return 'none';
       return st === 'inactive' || st === 'off' ? 'none' : st;
     }
     return isValuePresent(item, s.values[item.id]) ? 'logged' : 'none';
@@ -593,7 +610,11 @@ export function renderToday(root, { date, ctx }) {
 
   function refreshAllDone() {
     for (const group of groups) {
-      const actionable = group.items.filter((it) => it.type === 'bool' || it.type === 'checklist');
+      // A checklist marked day off is skipped by "All done" while it is on.
+      const actionable = group.items.filter((it) => (
+        it.type === 'bool'
+        || (it.type === 'checklist' && !isDayOffOn(it, s.values[it.id]))
+      ));
       if (!actionable.length) continue;
       const done = actionable.every((it) => (it.type === 'bool' ? s.values[it.id] === true : isChecklistComplete(it)));
       const sec = sectionEls.get(group.id);
@@ -625,14 +646,27 @@ export function renderToday(root, { date, ctx }) {
       case 'checklist': {
         const obj = value && typeof value === 'object' ? value : {};
         const opts = item.options || [];
+        const offLabel = dayOffLabel(item);
+        const dayOff = offLabel ? isDayOffOn(item, value) : false;
         let count = 0;
+        el.classList.toggle('is-day-off', dayOff);
+        const chips = el.querySelector('.chips');
+        if (chips) chips.classList.toggle('is-disabled', dayOff);
         el.querySelectorAll('.chip').forEach((btn) => {
           const on = obj[btn.dataset.option] === true;
           if (on) count += 1;
           btn.setAttribute('aria-pressed', String(on));
+          btn.disabled = dayOff;
         });
         const meta = el.querySelector('[data-role="meta"]');
-        if (meta) meta.textContent = `${count}/${opts.length}`;
+        if (meta) {
+          meta.textContent = `${count}/${opts.length}`;
+          meta.classList.toggle('is-hidden', dayOff);
+          if (dayOff) meta.setAttribute('aria-hidden', 'true');
+          else meta.removeAttribute('aria-hidden');
+        }
+        const toggle = el.querySelector('[data-role="day-off-toggle"]');
+        if (toggle) toggle.setAttribute('aria-pressed', String(dayOff));
         break;
       }
       case 'meal_levels': {
@@ -711,7 +745,11 @@ export function renderToday(root, { date, ctx }) {
     // Close-day sheet only concerns scored items expected on this date;
     // weekend "off" items are never listed as missed. Weekly-target items
     // with a rest day available are called out separately as rest days.
-    const untouched = expectedItems.filter((it) => it.scored && !isValuePresent(it, s.values[it.id]));
+    const untouched = expectedItems.filter((it) => (
+      it.scored
+      && !isValuePresent(it, s.values[it.id])
+      && !isDayOffOn(it, s.values[it.id])
+    ));
     const missed = [];
     const restItems = [];
     for (const it of untouched) {
@@ -1010,6 +1048,9 @@ export function renderToday(root, { date, ctx }) {
       if (item.type === 'bool') {
         if (s.values[item.id] !== true) applyChange(item.id, true);
       } else if (item.type === 'checklist') {
+        // "All done" skips a checklist while its day-off toggle is on and
+        // never sets or clears the toggle.
+        if (isDayOffOn(item, s.values[item.id])) continue;
         const opts = item.options || [];
         if (!opts.length) continue;
         const cur = s.values[item.id] && typeof s.values[item.id] === 'object' ? { ...s.values[item.id] } : {};
@@ -1091,10 +1132,26 @@ export function renderToday(root, { date, ctx }) {
         break;
       }
       case 'toggle-chip': {
+        if (isDayOffOn(item, s.values[item.id])) break;
         const cur = s.values[item.id] && typeof s.values[item.id] === 'object' ? { ...s.values[item.id] } : {};
         const opt = actionEl.dataset.option;
         cur[opt] = cur[opt] !== true;
         applyChange(item.id, cur);
+        break;
+      }
+      case 'toggle-day-off': {
+        if (!dayOffLabel(item)) break;
+        const cur = s.values[item.id] && typeof s.values[item.id] === 'object' && !Array.isArray(s.values[item.id])
+          ? { ...s.values[item.id] }
+          : {};
+        if (cur.day_off === true) {
+          delete cur.day_off;
+          const next = Object.keys(cur).length ? cur : null;
+          applyChange(item.id, next);
+        } else {
+          cur.day_off = true;
+          applyChange(item.id, cur);
+        }
         break;
       }
       case 'now': {

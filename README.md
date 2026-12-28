@@ -13,6 +13,7 @@ Self-hosted and deliberately small: Python (FastAPI + stdlib SQLite), plain HTML
 - **Weekends** — `weekend_days` marks selected weekdays as weekend. Items can be switched off (`"weekend": "off"`) or given overridden rules/targets, and off items are shown in a muted "Not expected today" row rather than scored.
 - **Day types** — each day can override its type: `work` (Working day), `first_half_off` (First half off), `second_half_off` (Second half off) or `off` (Day off). Half days, days off and working weekends are scored against matching targets, configurable per item via `day_types` overrides.
 - **Weekly targets** — a `bool` item can set `"weekly_target": N` (e.g. workout 4 times a week). Weeks run Monday–Sunday; the first `7 − N` misses are neutral `rest` days (never red and excluded from the overall score) and any later miss is red. Today shows progress such as "2 of 4 this week", and the Close-day sheet warns when untouched weekly items will count as rest days.
+- **Checklist day off** — a `checklist` item can optionally enable a per-day toggle with `"day_off": {"label": "Day off"}`. Turning it on marks that date as a neutral `rest` (ticks kept, excluded from overall/completion, never red/pending); the Close-day sheet, calendar, habit strip and Insights respect it.
 - **Temporary items** — `active_from` / `active_to` limit an item to a date range.
 - **Calendar** — month heatmap of the overall score, item selector (`Overall` plus each scored item), and a compact habit strip for recent history.
 - **Insights** — last 7 / 30 days, per-item completion percentage over days with a real score, logged-days count, and a small inline-SVG trend chart for scale items (stress / energy / mood when present in your config).
@@ -49,7 +50,7 @@ Open <http://127.0.0.1:8300>. With no personal config present the app uses `conf
 cp config/items.example.json config/items.json
 ```
 
-`config/items.json` is gitignored. The seed script also reads whichever config is active (see `LIFEOS_ITEMS` below).
+`config/items.json` is gitignored. The seed script also reads whichever config is active (see `LIFEOS_ITEMS` below) and occasionally exercises the checklist `day_off` toggle when configured.
 
 To try multi-user mode, copy the generic users example and add one items file per person (all gitignored):
 
@@ -172,6 +173,7 @@ The file is a JSON object with two required top-level keys and one optional flag
 | `weekend` | Optional legacy day-off override: either `"off"` (not expected on a day off; never scored or red, though a value may still be logged and stored) or an object of overrides shallow-merged over the item, e.g. `{"target": "08:30", "rule": {...}}`. Applied when the effective day type is `off` (unless `day_types.off` is set) and reused by `"weekend"` day-type overrides. |
 | `day_types` | Optional map of day type id → override. Override is an object shallow-merged over the item (same as `weekend`), `"off"` (not expected → status `off`), or `"weekend"` (reuse this item's `weekend` value; no-op if it has none). Unknown type ids or override strings fail clearly at config load. |
 | `weekly_target` | Optional integer `1`–`6` on `bool` items only (anything else — wrong type, out of range, or on a non-bool item — fails at config load). The item is expected to be done that many times in a Monday–Sunday week; see [Weekly targets](#weekly-targets). |
+| `day_off` | Optional `{"label": "Day off"}` on `checklist` items only. The label is a non-empty string shown on the per-day toggle; any other shape or use on another type fails at config load. Checklist option ids may not be `day_off` (reserved for the toggle). See [Checklist day off](#checklist-day-off). |
 
 The weekend rule is evaluated against the **logged date**: if `bedtime` is logged on a Saturday or Sunday, its day-off override applies (covering Friday and Saturday nights).
 
@@ -203,13 +205,22 @@ A `bool` item with `"weekly_target": N` is tracked across the Monday–Sunday we
 - **API:** `GET`/`PUT /api/day/{date}` includes `"weekly": { item_id: {"done", "target", "rests_left"} }` summarising that week up to and including the date (`{}` when the config has no weekly-target items). `rests_left = max(0, allowed_rest − misses)`.
 - **Frontend:** the item hint shows progress (e.g. "2 of 4 this week"); `rest` uses the neutral blue-grey `pending` colour and the accessible label "Rest day" (never red). The bool control's third state shows as a rest when its status is `rest`. The Close-day sheet separates untouched weekly items with `rests_left ≥ 1` from missed items and says they will count as a rest day. When an earlier day in a week changes, cached later-day colours for that week are invalidated.
 
+### Checklist day off
+
+A `checklist` item with `"day_off": { "label": "Day off" }` gets a small per-day toggle in its header row:
+
+- **Storage:** the stored checklist value keeps its ticks and carries `"day_off": true`, e.g. `{"stretch": true, "strengthen": false, "day_off": true}`. Turning it off removes the `day_off` key; if no keys remain the value becomes `null` (not logged). It applies only to that date and goes through the normal values save/offline queue paths.
+- **Scoring:** `day_off: true` on an item with the setting → status `rest` (score `null`) on open, today and closed days, whatever is ticked; it is excluded from overall and completion, and is never `red` or `pending`. The key is ignored on checklist items without the setting. Turning it off restores normal checklist scoring; `{"day_off": false}` or `{}` with no ticks scores normally (red on a closed day).
+- **Frontend:** the toggle is at least 44px to tap; while on, chips are dimmed and disabled, existing ticks are kept, the count is replaced by the configured label, and the item's dot is neutral blue-grey. Section **All done** skips the item while on and neither sets nor clears the toggle. The Close-day sheet does not list it while on. Calendar, habit strip and Insights treat it as `rest`, with the configured label (e.g. "Day off") in accessible wording. Items without the setting are unchanged. The UI only shows the configured label.
+- **Config validation:** `day_off` must be an object with only a non-empty string `label`, `type` must be `checklist`, and no option may use the reserved id `day_off`.
+
 ### Value shapes
 
 | Type | Stored value |
 |---|---|
 | `time` | `"HH:MM"` in 24-hour format |
 | `bool` | `true` or `false` (an unset bool has no key) |
-| `checklist` | `{ option_id: true | false }` — partial ticks are valid values, unset options count as not done |
+| `checklist` | `{ option_id: true | false }` — partial ticks are valid values, unset options count as not done; optionally `"day_off": true` on items with the `day_off` setting |
 | `meal_levels` | `{ meal_id: level_id }` — missing meals count as 0 points |
 | `choice` | option id string |
 | `scale` | integer between `min` and `max` |
@@ -229,11 +240,11 @@ A `bool` item with `"weekly_target": N` is tracked across the Monday–Sunday we
 
 ### Scoring rules
 
-- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on that date / day type), `rest` (a weekly-target miss within the week's allowed rest days; score `null`), and `pending` (today-open incomplete checklist; score `null`).
+- Item statuses: `green` (1.0), `yellow` (0.5), `red` (0.0), `none` (no value), `inactive` (outside active range), `off` (not expected on that date / day type), `rest` (a weekly-target miss within the week's allowed rest days, or a checklist with day off on that date; score `null`), and `pending` (today-open incomplete checklist; score `null`).
 - **Missing is not failed**: on an open day an item with no value is `none`, never red. A day with no entry is unlogged.
 - **Overall** = mean of real item scores (`green`/`yellow`/`red`) of scored, active, non-off items. `>= 0.8` green, `>= 0.55` yellow, else red. With fewer than 3 real scores there is no numeric overall score (`score: null`). `rest`, `pending`, `off`, `inactive` and `none` are excluded.
-- **Closed day**: every scored, active item with no value becomes a miss (`red`, except a weekly-target item whose miss is still within its allowed rest days → `rest`). Off and inactive items stay `off` / `inactive` and are excluded.
-- **Today (open)**: overall status is `in_progress` (with the computed score when it exists). Checklist items whose computed status would be red or yellow become `pending` with score `null` and are excluded from the overall mean; explicit values of other types keep their real status.
+- **Closed day**: every scored, active item with no value becomes a miss (`red`, except a weekly-target item whose miss is still within its allowed rest days → `rest`, and a checklist marked day off → `rest`). Off and inactive items stay `off` / `inactive` and are excluded.
+- **Today (open)**: overall status is `in_progress` (with the computed score when it exists). Checklist items whose computed status would be red or yellow become `pending` with score `null` and are excluded from the overall mean; explicit values of other types keep their real status. A checklist marked day off stays `rest`, never `pending`.
 - **Weekend off items** are never counted, never pending and never red, even on a closed day.
 - **Reopen** (`closed: false`) restores open-day scoring but keeps stored values.
 

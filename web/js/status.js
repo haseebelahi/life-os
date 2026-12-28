@@ -222,6 +222,21 @@ export function pctText(score) {
   return typeof score === 'number' && Number.isFinite(score) ? `${Math.round(score * 100)}%` : '–';
 }
 
+export function dayOffLabel(item) {
+  if (!item || item.type !== 'checklist') return '';
+  const cfg = item.day_off;
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return '';
+  return typeof cfg.label === 'string' && cfg.label.trim() ? cfg.label : '';
+}
+
+export function isDayOffOn(item, value) {
+  return Boolean(dayOffLabel(item))
+    && Boolean(value)
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && value.day_off === true;
+}
+
 export function isValuePresent(item, value) {
   if (value === null || value === undefined) return false;
   switch (item.type) {

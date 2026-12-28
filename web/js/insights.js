@@ -53,7 +53,7 @@ function summarize(ctx, days, startISO, period) {
     const activeDates = dates.filter((d) => isItemActive(item, d));
     if (!activeDates.length) continue;
     // Completion % = average score over days where this item has a real
-    // result (green / yellow / red). none, pending and inactive are excluded.
+    // result (green / yellow / red). none, pending, rest and inactive are excluded.
     let scoredDays = 0;
     let sum = 0;
     for (const d of activeDates) {

@@ -99,6 +99,40 @@ def _validate_weekly_target(item: dict, source: Path) -> None:
         )
 
 
+def _validate_day_off(item: dict, source: Path) -> None:
+    """Validate optional v2.4 day_off toggle on checklist items."""
+    if not isinstance(item, dict):
+        raise ValueError(f"{source}: every item must be an object")
+    item_id = item.get("id", "<unknown>")
+    item_type = item.get("type")
+    if "day_off" in item:
+        if item_type != "checklist":
+            raise ValueError(
+                f"{source}: item {item_id!r}: day_off is only allowed on checklist items"
+            )
+        cfg = item.get("day_off")
+        if not isinstance(cfg, dict) or set(cfg.keys()) != {"label"}:
+            raise ValueError(
+                f"{source}: item {item_id!r}: day_off must be an object with a single "
+                '"label" key'
+            )
+        label = cfg.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(
+                f"{source}: item {item_id!r}: day_off.label must be a non-empty string"
+            )
+    if item_type == "checklist":
+        options = item.get("options")
+        if isinstance(options, list):
+            for opt in options:
+                opt_id = opt.get("id") if isinstance(opt, dict) else opt
+                if opt_id == "day_off":
+                    raise ValueError(
+                        f"{source}: item {item_id!r}: checklist option id 'day_off' is "
+                        "reserved for the day_off toggle"
+                    )
+
+
 def resolve_config_path(path: str | Path | None = None) -> Path:
     if path is not None:
         return Path(path)
@@ -134,6 +168,7 @@ def load_config(path: str | Path | None = None) -> dict:
     for item in items:
         _validate_item_overrides(item, source)
         _validate_weekly_target(item, source)
+        _validate_day_off(item, source)
     if not isinstance(weekend_days, list) or not all(
         isinstance(day, str) and day in WEEKDAY_CODES for day in weekend_days
     ):

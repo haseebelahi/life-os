@@ -308,7 +308,12 @@ def make_day_values(
         elif item_type == "checklist":
             p = _option_probability(eff, late, weekend)
             options = eff.get("options") or []
-            values[item_id] = {opt["id"]: rng.random() < p for opt in options}
+            checklist = {opt["id"]: rng.random() < p for opt in options}
+            # Occasionally use the per-checklist day-off toggle (keeping
+            # whatever ticks were generated) so demo history includes rests.
+            if scoring.day_off_label(item) is not None and rng.random() < 0.07:
+                checklist["day_off"] = True
+            values[item_id] = checklist
         elif item_type == "meal_levels":
             meals = eff.get("meals") or []
             values[item_id] = {

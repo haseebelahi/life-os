@@ -288,6 +288,22 @@ def weekly_summary(
     return out
 
 
+# --- v2.4 checklist day off --------------------------------------------------
+
+
+def day_off_label(item: dict) -> str | None:
+    """Return the configured day_off toggle label for a checklist item, else None."""
+    if not isinstance(item, dict) or item.get("type") != "checklist":
+        return None
+    cfg = item.get("day_off")
+    if not isinstance(cfg, dict):
+        return None
+    label = cfg.get("label")
+    if isinstance(label, str) and label.strip():
+        return label
+    return None
+
+
 def item_for_day(
     item: dict,
     day: str | date_cls,
@@ -329,6 +345,9 @@ def score_item(
       done -> green, miss -> ``rest`` while within the allowed rest days,
       otherwise red. ``week_context`` supplies the other days of that week as
       ``{date: {"values", "closed", "day_type"}}``.
+    - Checklist day_off (v2.4): value ``{"day_off": true, ...}`` on an item with
+      a ``day_off`` setting is ``rest`` (score null) on open, today and closed
+      days, whatever is ticked; the key is ignored on items without the setting.
     - Open day: a missing/None value is ``none`` (never red) — missing != failed.
     - Closed day: every scored, active item with no value (or an empty /
       unusable value) is ``red`` (missed, score 0).
@@ -353,6 +372,25 @@ def score_item(
     off, effective = _resolve_override(item, effective_type)
     if off:
         return {"status": "off", "score": None}
+
+    # v2.4: a checklist marked day_off is a rest on open, today and closed
+    # days, whatever is ticked. Items without the setting ignore the key.
+    if (
+        day_off_label(item) is not None
+        and isinstance(value, dict)
+        and value.get("day_off") is True
+    ):
+        return {"status": "rest", "score": None}
+
+    # Ignored on checklists without the setting: act as if the reserved key
+    # were not present in the stored value.
+    if (
+        effective.get("type") == "checklist"
+        and day_off_label(item) is None
+        and isinstance(value, dict)
+        and "day_off" in value
+    ):
+        value = {k: v for k, v in value.items() if k != "day_off"}
 
     if not effective.get("scored", True):
         return {"status": "none", "score": None}

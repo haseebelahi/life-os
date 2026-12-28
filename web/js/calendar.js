@@ -19,7 +19,7 @@ import {
   parseISO,
   pad2,
 } from './dates.js';
-import { isItemActive, normalizeStatus, overallStatus, pctText, statusWord } from './status.js';
+import { isItemActive, normalizeStatus, overallStatus, pctText, statusWord, dayOffLabel, isDayOffOn } from './status.js';
 import { ICON } from './icons.js';
 
 const MONTH_CACHE_LIMIT = 24;
@@ -191,6 +191,13 @@ export function renderCalendar(root, { monthKey, ctx }) {
     noticeEl.textContent = "Offline — couldn't refresh calendar data.";
   }
 
+  function restOrStatusWord(item, day, status) {
+    if (status === 'rest' && item && dayOffLabel(item) && day && day.values && isDayOffOn(item, day.values[item.id])) {
+      return dayOffLabel(item);
+    }
+    return statusWord(status);
+  }
+
   function cellLabel(iso, status, day, typeInfo) {
     const long = formatLong(iso);
     let base;
@@ -203,7 +210,7 @@ export function renderCalendar(root, { monthKey, ctx }) {
           : `${long}: overall ${pctText(score)}`;
       }
     } else {
-      base = `${long}: ${selectedLabel()} — ${statusWord(status)}`;
+      base = `${long}: ${selectedLabel()} — ${restOrStatusWord(selectedItem(), day, status)}`;
     }
     if (typeInfo && typeInfo.explicit && ctx.showDayType !== false) base += `, day type: ${ctx.dayTypeLabel(typeInfo.effective)}`;
     return base;
@@ -214,7 +221,10 @@ export function renderCalendar(root, { monthKey, ctx }) {
     const hideTypes = ctx.showDayType === false;
     legendEl.classList.toggle('legend-no-types', hideTypes);
     const changed = hideTypes ? '' : '<span class="legend-type"><i class="legend-mark" aria-hidden="true"></i>Changed day type</span>';
-    const rest = item && item.weekly_target != null ? '<span><i data-status="rest"></i>Rest day</span>' : '';
+    const restLabel = item && dayOffLabel(item) ? dayOffLabel(item) : 'Rest day';
+    const rest = item && (item.weekly_target != null || dayOffLabel(item))
+      ? `<span><i data-status="rest"></i>${esc(restLabel)}</span>`
+      : '';
     if (!item) {
       legendEl.innerHTML = `<span><i data-status="green"></i>80%+</span><span><i data-status="yellow"></i>55–79%</span><span><i data-status="red"></i>Below 55%</span><span><i data-status="pending"></i>In progress</span><span><i data-status="none"></i>Not logged</span>${changed}`;
     } else {
@@ -271,7 +281,7 @@ export function renderCalendar(root, { monthKey, ctx }) {
         if (!active) status = 'inactive';
         else if (day && day.scores && day.scores[item.id] && typeof day.scores[item.id].status === 'string') status = normalizeStatus(day.scores[item.id].status);
         else status = ctx.isOffForType(item, typeId) ? 'off' : 'none';
-        const label = `${formatLong(d)} — ${item.label}: ${statusWord(status)}`;
+        const label = `${formatLong(d)} — ${item.label}: ${restOrStatusWord(item, day, status)}`;
         parts.push(`<button type="button" class="hcell${d === today ? ' is-today' : ''}" data-date="${d}" data-status="${status}" aria-label="${esc(label)}" title="${esc(label)}"></button>`);
       }
     }

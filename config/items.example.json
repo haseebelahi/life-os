@@ -86,6 +86,7 @@
       "section": "morning",
       "type": "checklist",
       "active_from": "2026-11-20",
+      "day_off": { "label": "Day off" },
       "options": [
         { "id": "stretch", "label": "Stretch" },
         { "id": "strengthen", "label": "Strength" }
